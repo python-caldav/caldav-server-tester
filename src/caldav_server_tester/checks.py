@@ -13,11 +13,13 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import escape as xml_escape
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import icalendar
 from caldav.calendarobjectresource import CalendarObjectResource, Event, Journal, Todo, _quote_uid
 from caldav.collection import Principal
 from caldav.compatibility_hints import FeatureSet
 from caldav.davobject import DAVObject
-from caldav.elements import dav, ical
+from caldav.elements import cdav, dav, ical
+from caldav.elements.base import BaseElement
 from caldav.lib.auth import extract_auth_types
 from caldav.lib.error import (
     UID_CONFLICT_PRECONDITIONS,
@@ -31,6 +33,7 @@ from caldav.lib.error import (
     parse_preconditions,
 )
 from caldav.lib.http_sync import CaseInsensitiveDict
+from caldav.lib.namespace import ns
 from caldav.lib.python_utilities import to_local
 from caldav.search import CalDAVSearcher
 
@@ -9389,6 +9392,236 @@ class CheckFreeBusyQuery(Check):
                 "freebusy-query",
                 {"support": "broken", "behaviour": f"unexpected error during freebusy query: {e}"},
             )
+
+
+class _ScheduleCalendarTransp(BaseElement):
+    tag = ns("C", "schedule-calendar-transp")
+
+
+class _Opaque(BaseElement):
+    tag = ns("C", "opaque")
+
+
+class CheckNewCalendarOpaque(Check):
+    """
+    Checks whether the events of a newly created calendar count as busy time.
+
+    Where the schedule-calendar-transp property is missing, RFC 6638 section
+    9.1 has the calendar counted as opaque.  Bedework makes new calendars
+    transparent: their events are no busy time in a free-busy-query until the
+    property is changed.
+    """
+
+    depends_on = {CheckMakeDeleteCalendar}
+    FEATURE = "create-calendar.opaque"
+    features_to_be_checked = {FEATURE}
+    CALENDAR_ID = "csc_calendar_opaque"
+
+    def _run_check(self) -> None:
+        try:
+            cal = self.second_calendar(self.CALENDAR_ID) if self.takes_effect("create-calendar") else None
+        except (DAVError, AuthorizationError):
+            cal = None
+        if cal is None:
+            self.set_feature(
+                self.FEATURE, {"support": "unknown", "behaviour": "cannot test, a new calendar cannot be created"}
+            )
+            return
+        try:
+            self.set_feature(self.FEATURE, self._grade(cal))
+        finally:
+            with contextlib.suppress(Exception):
+                cal.delete()
+
+    @staticmethod
+    def _grade(cal):
+        tag = _ScheduleCalendarTransp.tag
+        answer = cal.get_properties([_ScheduleCalendarTransp()], parse_props=False).get(tag)
+        if answer is not None and ns("C", "transparent") in [child.tag for child in answer]:
+            return {"support": "unsupported", "behaviour": "a new calendar is created transparent"}
+        return "full"
+
+
+def _with_zone(moment, tzid):
+    """icalendar 7 leaves the TZID of a FREEBUSY period to the reader"""
+    if not isinstance(moment, datetime) or moment.tzinfo or not tzid:
+        return moment
+    try:
+        return moment.replace(tzinfo=ZoneInfo(str(tzid)))
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return moment
+
+
+def busy_periods(raw):
+    """(start, end) of the periods with busy time in the answer to a
+    free-busy-query, in UTC; those that can't be placed are left out."""
+    periods = []
+    for component in icalendar.Calendar.from_ical(raw).walk("VFREEBUSY"):
+        ## Radicale 3.2.3 to 3.8.1 sends one VFREEBUSY per busy time
+        if "FBTYPE" in component:
+            periods.append((component.decoded("DTSTART"), component.decoded("DTEND")))
+        value = component.get("FREEBUSY", [])
+        for period in value if isinstance(value, list) else [value]:
+            if period.params.get("FBTYPE", "BUSY") != "FREE":
+                start, end = (_with_zone(moment, period.params.get("TZID")) for moment in (period.start, period.end))
+                periods.append((start, end))
+    return [
+        (start.astimezone(utc), end.astimezone(utc))
+        for start, end in periods
+        if isinstance(start, datetime) and start.tzinfo and isinstance(end, datetime) and end.tzinfo
+    ]
+
+
+class CheckFreeBusyFloating(Check):
+    """
+    Checks where a free-busy-query (RFC 4791 section 7.10) places all-day
+    events and events at a floating time.
+
+    Section 7.3 requires the calendar-timezone property of the calendar for
+    both where it is set; the probe sets it to Pacific/Marquesas in a new
+    calendar, which no server is likely to use where it ignores the property.
+    Two things are told apart: whether the busy time is placed in that time
+    zone, and whether the server also looks for the event in it.  sabre/dav
+    (Nextcloud, Baikal, Davis) and DAViCal do the first and not the second,
+    so a range the event overlaps in that time zone only comes back empty: a
+    'quirk', as asking for a day more on each side finds it.  Where it is
+    placed as if in UTC, nothing helps.
+    """
+
+    depends_on = {PrepareCalendar, CheckFreeBusyQuery, CheckMakeDeleteCalendar}
+    FEATURE = "freebusy-query.floating"
+    features_to_be_checked = {FEATURE}
+    CALENDAR_ID = "csc_freebusy_floating"
+    ZONE = "Pacific/Marquesas"
+    VTIMEZONE = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//caldav-server-tester//free-busy probe//EN\r\n"
+        f"BEGIN:VTIMEZONE\r\nTZID:{ZONE}\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\n"
+        "TZOFFSETFROM:-0930\r\nTZOFFSETTO:-0930\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+        "END:VCALENDAR\r\n"
+    )
+
+    ## What is stored on a day in January: what it is, its UID, its day, its
+    ## DTSTART and DTEND, the hours from and to which it lasts, and the half
+    ## hours asked for, which are its first and its last.  All hours are after
+    ## the start of the day.
+    EVENTS = (
+        (
+            "an all-day event",
+            "csc_freebusy_allday",
+            20,
+            "DTSTART;VALUE=DATE:{0}0120\r\nDTEND;VALUE=DATE:{0}0121\r\n",
+            (0, 24),
+            (0, 23.5),
+        ),
+        (
+            "an event at a floating time",
+            "csc_freebusy_floating_event",
+            25,
+            "DTSTART:{0}0125T200000\r\nDTEND:{0}0125T210000\r\n",
+            (20, 21),
+            (20, 20.5),
+        ),
+    )
+    ## Pacific/Marquesas is nine and a half hours behind UTC
+    OFFSET = 9.5
+    PLACED, SELECTED_ELSEWHERE, IN_UTC = "placed", "left out", "placed in UTC"
+    ELSEWHERE, NOT_REPORTED = "placed in another time zone", "not reported at a time that can be placed"
+
+    def _run_check(self) -> None:
+        if not self.feature_check_result("freebusy-query"):
+            return
+        try:
+            cal = self.second_calendar(self.CALENDAR_ID) if self.takes_effect("create-calendar") else None
+        except (DAVError, AuthorizationError):
+            cal = None
+        if cal is None:
+            self.set_feature(self.FEATURE, self._unknown("a new calendar cannot be created"))
+            return
+        try:
+            self.set_feature(self.FEATURE, self._probe(cal))
+        finally:
+            with contextlib.suppress(Exception):
+                cal.delete()
+
+    @staticmethod
+    def _unknown(why):
+        return {"support": "unknown", "behaviour": f"cannot test, {why}"}
+
+    def _ical(self, uid, times):
+        year = self.checker.fixture_base_year
+        return (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//caldav-server-tester//free-busy probe//EN\r\n"
+            f"BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:{year}0101T000000Z\r\nSUMMARY:{uid}\r\nTRANSP:OPAQUE\r\n"
+            f"{times.format(year)}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+
+    def _probe(self, cal):
+        try:
+            cal.set_properties([cdav.CalendarTimeZone(self.VTIMEZONE)])
+        except (DAVError, AuthorizationError) as exc:
+            require_answer(exc)
+            return self._unknown("calendar-timezone cannot be set")
+        zone = cal.get_properties([cdav.CalendarTimeZone()]).get(cdav.CalendarTimeZone.tag)
+        if self.ZONE not in str(zone):
+            return self._unknown("calendar-timezone is not kept")
+        ## Bedework's new calendars are transparent: create-calendar.opaque
+        with contextlib.suppress(DAVError, AuthorizationError):
+            cal.set_properties([_ScheduleCalendarTransp() + _Opaque()])
+        try:
+            for _, uid, _, times, *_ in self.EVENTS:
+                cal.add_event(self._ical(uid, times))
+        except (DAVError, AuthorizationError) as exc:
+            require_answer(exc)
+            return self._unknown("an event cannot be stored")
+        time.sleep(getattr(CalDAVSearcher, "_csc_search_delay", 0) or 0)
+        try:
+            kinds = {what: self._kind(cal, day, *hours) for what, _, day, _, *hours in self.EVENTS}
+        except DAVError as exc:
+            require_answer(exc)
+            return self._unknown(f"the free-busy-query fails: {exc}")
+        except ValueError as exc:
+            return self._unknown(f"the answer to the free-busy-query cannot be read: {exc}")
+        return self._grade(kinds)
+
+    def _kind(self, cal, day, lasts, asked):
+        start = datetime(self.checker.fixture_base_year, 1, day, tzinfo=utc)
+
+        def at(hours):
+            return start + timedelta(hours=hours)
+
+        def placed(periods, offset):
+            return any(begin == at(lasts[0] + offset) for begin, _ in periods)
+
+        ## UTC+14 to UTC-12, with the first and the last hour of the event in both
+        periods = self._busy(cal, at(lasts[0] - 14), at(lasts[1] + 12))
+        if not periods:
+            return self.NOT_REPORTED
+        if placed(periods, self.OFFSET):
+            ranges = [(at(hour + self.OFFSET), at(hour + 0.5 + self.OFFSET)) for hour in asked]
+            return self.PLACED if all(self._busy(cal, *range_) for range_ in ranges) else self.SELECTED_ELSEWHERE
+        return self.IN_UTC if placed(periods, 0) else self.ELSEWHERE
+
+    def _busy(self, cal, start, end):
+        answer = cal._query(cdav.FreeBusyQuery() + [cdav.TimeRange(start, end)], 1, "report")
+        try:
+            return busy_periods(answer.raw)
+        except Exception as exc:
+            raise ValueError(repr(exc)) from exc
+
+    def _grade(self, kinds):
+        if set(kinds.values()) == {self.NOT_REPORTED}:
+            return self._unknown("the free-busy-query has none of the events at a time that can be placed")
+        wrong = {what: kind for what, kind in kinds.items() if kind != self.PLACED}
+        if not wrong:
+            return "full"
+        notes = "; ".join(
+            f"{what} is {kind} of a range overlapping it in the calendar's time zone only"
+            if kind == self.SELECTED_ELSEWHERE
+            else f"{what} is {kind}"
+            for what, kind in wrong.items()
+        )
+        quirk = set(wrong.values()) == {self.SELECTED_ELSEWHERE}
+        return {"support": "quirk" if quirk else "unsupported", "behaviour": notes}
 
 
 class CheckScheduling(Check):
