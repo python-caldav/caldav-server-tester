@@ -288,7 +288,7 @@ class Check:
                 time.sleep(1)
         return None, self.RETRY_ATTEMPTS, error
 
-    def second_calendar(self, cal_id):
+    def second_calendar(self, cal_id, principal=None):
         """An empty calendar at ``cal_id`` (also its name), for a probe that needs a second one.
 
         Old ones by that name are deleted first (runs before the cal_id was
@@ -298,8 +298,9 @@ class Check:
         something in it will not go, which would skew the probe.  Where the
         cal_id is still taken, say by a delete the server carries out late, a
         calendar is made by name only.  Raises what ``make_calendar()`` raises.
+        ``principal`` is the user to make it for, the one logged in by default.
         """
-        principal = self.client.principal()
+        principal = principal or self.client.principal()
         if self.checker.features_checked.is_supported("delete-calendar", str) == "unsupported":
             left = principal.calendar(cal_id=cal_id)
             if self._calendar_is_accessible(left) and self._emptied(left):

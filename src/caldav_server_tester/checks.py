@@ -9417,7 +9417,9 @@ class CheckScheduleCalendarTransp(Check):
     set to transparent and to opaque, is read back as set, and is respected:
     the events of a transparent calendar are no busy time in a free-busy-query
     (RFC 4791 section 7.10), those of an opaque one are.  The calendar is left
-    opaque, the value set last.
+    opaque, the value set last.  The property is meant for the busy time of
+    RFC 6638, so a REPORT ignoring it is only unsupported; the outbox is
+    CheckScheduleCalendarTranspScheduling.
     """
 
     depends_on = {PrepareCalendar, CheckFreeBusyQuery, CheckMakeDeleteCalendar}
@@ -9428,7 +9430,14 @@ class CheckScheduleCalendarTransp(Check):
     UID = "csc_schedule_calendar_transp_event"
     VALUES = (("transparent", _Transparent, False), ("opaque", _Opaque, True))
     ## A problem with each value, the worst decides
-    REFUSED, NOT_KEPT, NOT_RESPECTED, WRONG = "ungraceful", "unsupported", "broken", "broken"
+    REFUSED, NOT_KEPT, WRONG = "ungraceful", "unsupported", "broken"
+    ## The property is meant for the busy time of RFC 6638, which a
+    ## free-busy-query REPORT of RFC 4791 need not follow
+    NOT_RESPECTED = "unsupported"
+    ## Whether the busy time asked for is that of a whole user rather than of
+    ## the calendar alone: other calendars may then be busy too, and this one
+    ## may not count at all
+    WHOLE_USER = False
 
     def _run_check(self) -> None:
         ## Without a free-busy-query REPORT, only the observation is made
@@ -9484,7 +9493,18 @@ class CheckScheduleCalendarTransp(Check):
         return ""
 
     def _probe(self, cal):
-        year = self.checker.fixture_base_year
+        ## Only PrepareCalendar sets fixture_base_year
+        year = getattr(self.checker, "fixture_base_year", None) or _base_year()
+        start = datetime(year, 1, 15, 9, tzinfo=utc)
+        if self.WHOLE_USER:
+            try:
+                if self._busy(cal, start, start + timedelta(hours=3)):
+                    return self._unknown("the user is already busy at the time of the probe's event")
+            except DAVError as exc:
+                require_answer(exc)
+                return self._unknown(f"the free-busy request fails: {exc}")
+            except ValueError as exc:
+                return self._unknown(f"the answer to the free-busy request cannot be read: {exc}")
         try:
             cal.add_event(
                 "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//caldav-server-tester//transp probe//EN\r\n"
@@ -9495,8 +9515,7 @@ class CheckScheduleCalendarTransp(Check):
         except (DAVError, AuthorizationError) as exc:
             require_answer(exc)
             return self._unknown("an event cannot be stored")
-        start = datetime(year, 1, 15, 9, tzinfo=utc)
-        support, notes = "full", []
+        problems, answers = [], []
         for value, element, busy in self.VALUES:
             before = self._read(cal)
             try:
@@ -9513,6 +9532,7 @@ class CheckScheduleCalendarTransp(Check):
                     return self._unknown(f"the free-busy-query fails: {exc}")
                 except ValueError as exc:
                     return self._unknown(f"the answer to the free-busy-query cannot be read: {exc}")
+                answers.append(is_busy)
                 after = self._read(cal)
                 ## A calendar without the property is opaque (RFC 6638 section 9.1)
                 if after and after not in (value, before or "opaque"):
@@ -9523,17 +9543,28 @@ class CheckScheduleCalendarTransp(Check):
                 elif after != value:
                     problem, note = self.NOT_KEPT, f"{value} is not kept"
                 elif is_busy != busy:
+                    if self.WHOLE_USER and not any(answers) and value == self.VALUES[-1][0]:
+                        ## busy under neither value: what the PROPPATCH and the
+                        ## read back found still holds, the busy time says nothing
+                        if not problems:
+                            return self._unknown(
+                                "the event is never busy, so the calendar may not count towards the busy time at all"
+                            )
+                        continue
                     problem, note = self.NOT_RESPECTED, f"{value} is kept, but the event is {'not ' * busy}busy"
                 else:
                     continue
-            notes.append(note)
+            problems.append((problem, note))
+        support = "full"
+        for problem, _ in problems:
             if is_worse(problem, support):
                 support = problem
         if support == "full":
             return "full"
-        return {"support": support, "behaviour": "; ".join(notes)}
+        return {"support": support, "behaviour": "; ".join(note for _, note in problems)}
 
-    _busy = staticmethod(lambda cal, start, end: _free_busy_query(cal, start, end))
+    def _busy(self, cal, start, end):
+        return _free_busy_query(cal, start, end)
 
 
 def _with_zone(moment, tzid):
@@ -9868,6 +9899,67 @@ class CheckFreeBusyQueryRFC6638(Check):
             self.set_feature("scheduling.freebusy-query", {"support": "ungraceful", "behaviour": str(e)})
         except Exception as e:
             self.set_feature("scheduling.freebusy-query", {"support": "broken", "behaviour": str(e)})
+
+
+class CheckScheduleCalendarTranspScheduling(CheckScheduleCalendarTransp):
+    """
+    Checks whether schedule-calendar-transp (RFC 6638 section 9.1) is
+    respected where that section is about: the owner's busy time, as a
+    free-busy request through the schedule outbox (section 5) gives it.
+
+    The calendar is made in the account of a second user, whose busy time is
+    asked for; it is graded as the free-busy-query REPORT is, by
+    CheckScheduleCalendarTransp.  An event busy under neither value is
+    unknown: some servers count only the calendars in the free-busy set of
+    the inbox, which a new calendar need not be in.
+    """
+
+    depends_on = {CheckFreeBusyQueryRFC6638, CheckMakeDeleteCalendar}
+    FEATURE = "scheduling.freebusy-query.schedule-calendar-transp"
+    features_to_be_checked = {FEATURE}
+    CALENDAR_ID = "csc_schedule_calendar_transp_outbox"
+    WHOLE_USER = True
+    ## Here the property is what decides
+    NOT_RESPECTED = "broken"
+
+    def _run_check(self) -> None:
+        if not self.feature_check_result("scheduling.freebusy-query"):
+            return
+        if not self.checker.extra_principals:
+            self.set_feature(self.FEATURE, self._unknown("only one user is configured"))
+            return
+        attendee = self.checker.extra_principals[0]
+        self._attendee = resolve_cu_address(attendee)
+        if not self._attendee:
+            self.set_feature(self.FEATURE, self._unknown("the second user has no calendar-user address"))
+            return
+        try:
+            cal = self.second_calendar(self.CALENDAR_ID, principal=attendee)
+        except (DAVError, AuthorizationError) as exc:
+            require_answer(exc)
+            self.set_feature(self.FEATURE, self._unknown("the second user cannot create a calendar"))
+            return
+        try:
+            self.set_feature(self.FEATURE, self._probe(cal))
+        finally:
+            with contextlib.suppress(Exception):
+                cal.delete()
+
+    def _busy(self, cal, start, end):
+        ## One FreeBusy per recipient, keyed as the server writes the
+        ## address, and the errors apart
+        try:
+            answer = dict(self.checker.principal.freebusy_request(start, end, [self._attendee]))
+        except AssertionError as exc:
+            ## caldav's check that the answer is a schedule-response
+            raise ValueError(f"the answer is no schedule-response: {exc!r}") from exc
+        errors = answer.pop("errors", None)
+        if len(answer) != 1:
+            raise ValueError(f"no busy time for the second user: {errors or answer}")
+        try:
+            return busy_periods(next(iter(answer.values())).data)
+        except Exception as exc:
+            raise ValueError(repr(exc)) from exc
 
 
 class CheckScheduleTag(Check):
