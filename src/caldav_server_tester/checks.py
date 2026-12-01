@@ -9402,44 +9402,138 @@ class _Opaque(BaseElement):
     tag = ns("C", "opaque")
 
 
-class CheckNewCalendarOpaque(Check):
-    """
-    Checks whether the events of a newly created calendar count as busy time.
+class _Transparent(BaseElement):
+    tag = ns("C", "transparent")
 
-    Where the schedule-calendar-transp property is missing, RFC 6638 section
-    9.1 has the calendar counted as opaque.  Bedework makes new calendars
-    transparent: their events are no busy time in a free-busy-query until the
-    property is changed.
+
+class CheckScheduleCalendarTransp(Check):
+    """
+    Checks the schedule-calendar-transp property of RFC 6638 section 9.1.
+
+    Two things are found out in a new calendar.  What it has to begin with is
+    an observation, not a feature: the RFC has a calendar without the property
+    counted as opaque, but leaves it to the server what a new calendar gets,
+    and Bedework 3 makes them transparent.  Then whether the property can be
+    set to transparent and to opaque, is read back as set, and is respected:
+    the events of a transparent calendar are no busy time in a free-busy-query
+    (RFC 4791 section 7.10), those of an opaque one are.  The calendar is left
+    opaque, the value set last.
     """
 
-    depends_on = {CheckMakeDeleteCalendar}
-    FEATURE = "create-calendar.opaque"
-    features_to_be_checked = {FEATURE}
-    CALENDAR_ID = "csc_calendar_opaque"
+    depends_on = {PrepareCalendar, CheckFreeBusyQuery, CheckMakeDeleteCalendar}
+    OBSERVATION = "create-calendar.default-opaque"
+    FEATURE = "freebusy-query.schedule-calendar-transp"
+    features_to_be_checked = {OBSERVATION, FEATURE}
+    CALENDAR_ID = "csc_schedule_calendar_transp"
+    UID = "csc_schedule_calendar_transp_event"
+    VALUES = (("transparent", _Transparent, False), ("opaque", _Opaque, True))
+    ## A problem with each value, the worst decides
+    REFUSED, NOT_KEPT, NOT_RESPECTED, WRONG = "ungraceful", "unsupported", "broken", "broken"
 
     def _run_check(self) -> None:
-        try:
-            cal = self.second_calendar(self.CALENDAR_ID) if self.takes_effect("create-calendar") else None
-        except (DAVError, AuthorizationError):
-            cal = None
-        if cal is None:
-            self.set_feature(
-                self.FEATURE, {"support": "unknown", "behaviour": "cannot test, a new calendar cannot be created"}
-            )
+        ## Without a free-busy-query REPORT, only the observation is made
+        report = self.feature_check_result("freebusy-query")
+        if not self.takes_effect("create-calendar"):
+            if report:
+                self.set_feature(self.FEATURE, self._unknown("a new calendar cannot be created"))
             return
         try:
-            self.set_feature(self.FEATURE, self._grade(cal))
+            cal = self.second_calendar(self.CALENDAR_ID)
+        except (DAVError, AuthorizationError) as exc:
+            require_answer(exc)
+            if report:
+                self.set_feature(self.FEATURE, self._unknown("a new calendar cannot be created"))
+            return
+        try:
+            ## Where calendars can't be deleted, second_calendar() hands back
+            ## the one an earlier run left, with whatever that run set
+            if self.checker.features_checked.is_supported("delete-calendar", str) != "unsupported":
+                value = self._read(cal)
+                if value is not None:
+                    self.set_feature(self.OBSERVATION, value != "transparent")
+            if report:
+                self.set_feature(self.FEATURE, self._probe(cal))
         finally:
             with contextlib.suppress(Exception):
                 cal.delete()
 
     @staticmethod
-    def _grade(cal):
-        tag = _ScheduleCalendarTransp.tag
-        answer = cal.get_properties([_ScheduleCalendarTransp()], parse_props=False).get(tag)
-        if answer is not None and ns("C", "transparent") in [child.tag for child in answer]:
-            return {"support": "unsupported", "behaviour": "a new calendar is created transparent"}
-        return "full"
+    def _unknown(why):
+        return {"support": "unknown", "behaviour": f"cannot test, {why}"}
+
+    @staticmethod
+    def _refusal(exc):
+        """The status a PROPPATCH is refused with: the one of the propstat,
+        where a 207 carries it, as Xandikos' 403 does"""
+        inner = re.search(r"<(?:\w+:)?status>HTTP/[\d.]+ (\d{3})", str(exc))
+        return int(inner.group(1)) if inner else refusal_status(exc)
+
+    @staticmethod
+    def _read(cal):
+        """'opaque', 'transparent', '' where the property is missing, None
+        where it can't be read"""
+        try:
+            answer = cal.get_properties([_ScheduleCalendarTransp()], parse_props=False).get(_ScheduleCalendarTransp.tag)
+        except (DAVError, AuthorizationError) as exc:
+            require_answer(exc)
+            return None
+        tags = [child.tag for child in answer] if answer is not None else []
+        for value, element, _ in CheckScheduleCalendarTransp.VALUES:
+            if element.tag in tags:
+                return value
+        return ""
+
+    def _probe(self, cal):
+        year = self.checker.fixture_base_year
+        try:
+            cal.add_event(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//caldav-server-tester//transp probe//EN\r\n"
+                f"BEGIN:VEVENT\r\nUID:{self.UID}\r\nDTSTAMP:{year}0101T000000Z\r\nSUMMARY:{self.UID}\r\n"
+                f"TRANSP:OPAQUE\r\nDTSTART:{year}0115T100000Z\r\nDTEND:{year}0115T110000Z\r\n"
+                "END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        except (DAVError, AuthorizationError) as exc:
+            require_answer(exc)
+            return self._unknown("an event cannot be stored")
+        start = datetime(year, 1, 15, 9, tzinfo=utc)
+        support, notes = "full", []
+        for value, element, busy in self.VALUES:
+            before = self._read(cal)
+            try:
+                cal.set_properties([_ScheduleCalendarTransp() + element()])
+            except (DAVError, AuthorizationError) as exc:
+                require_answer(exc)
+                problem, note = self.REFUSED, f"setting {value} is refused with {self._refusal(exc)}"
+            else:
+                time.sleep(getattr(CalDAVSearcher, "_csc_search_delay", 0) or 0)
+                try:
+                    is_busy = bool(self._busy(cal, start, start + timedelta(hours=3)))
+                except DAVError as exc:
+                    require_answer(exc)
+                    return self._unknown(f"the free-busy-query fails: {exc}")
+                except ValueError as exc:
+                    return self._unknown(f"the answer to the free-busy-query cannot be read: {exc}")
+                after = self._read(cal)
+                ## A calendar without the property is opaque (RFC 6638 section 9.1)
+                if after and after not in (value, before or "opaque"):
+                    ## Bedework 3 makes a transparent calendar opaque
+                    problem, note = self.WRONG, f"setting {value} makes the calendar {after}"
+                elif after is None:
+                    problem, note = self.NOT_KEPT, f"{value} cannot be read back"
+                elif after != value:
+                    problem, note = self.NOT_KEPT, f"{value} is not kept"
+                elif is_busy != busy:
+                    problem, note = self.NOT_RESPECTED, f"{value} is kept, but the event is {'not ' * busy}busy"
+                else:
+                    continue
+            notes.append(note)
+            if is_worse(problem, support):
+                support = problem
+        if support == "full":
+            return "full"
+        return {"support": support, "behaviour": "; ".join(notes)}
+
+    _busy = staticmethod(lambda cal, start, end: _free_busy_query(cal, start, end))
 
 
 def _with_zone(moment, tzid):
@@ -9470,6 +9564,16 @@ def busy_periods(raw):
         for start, end in periods
         if isinstance(start, datetime) and start.tzinfo and isinstance(end, datetime) and end.tzinfo
     ]
+
+
+def _free_busy_query(cal, start, end):
+    """The busy periods a free-busy-query for start to end reports; ValueError
+    where the answer can't be read."""
+    answer = cal._query(cdav.FreeBusyQuery() + [cdav.TimeRange(start, end)], 1, "report")
+    try:
+        return busy_periods(answer.raw)
+    except Exception as exc:
+        raise ValueError(repr(exc)) from exc
 
 
 class CheckFreeBusyFloating(Check):
@@ -9564,7 +9668,7 @@ class CheckFreeBusyFloating(Check):
         zone = cal.get_properties([cdav.CalendarTimeZone()]).get(cdav.CalendarTimeZone.tag)
         if self.ZONE not in str(zone):
             return self._unknown("calendar-timezone is not kept")
-        ## Bedework's new calendars are transparent: create-calendar.opaque
+        ## Bedework 3 creates calendars transparent: create-calendar.default-opaque
         with contextlib.suppress(DAVError, AuthorizationError):
             cal.set_properties([_ScheduleCalendarTransp() + _Opaque()])
         try:
@@ -9601,12 +9705,7 @@ class CheckFreeBusyFloating(Check):
             return self.PLACED if all(self._busy(cal, *range_) for range_ in ranges) else self.SELECTED_ELSEWHERE
         return self.IN_UTC if placed(periods, 0) else self.ELSEWHERE
 
-    def _busy(self, cal, start, end):
-        answer = cal._query(cdav.FreeBusyQuery() + [cdav.TimeRange(start, end)], 1, "report")
-        try:
-            return busy_periods(answer.raw)
-        except Exception as exc:
-            raise ValueError(repr(exc)) from exc
+    _busy = staticmethod(lambda cal, start, end: _free_busy_query(cal, start, end))
 
     def _grade(self, kinds):
         if set(kinds.values()) == {self.NOT_REPORTED}:

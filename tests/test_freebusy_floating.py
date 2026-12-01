@@ -1,6 +1,4 @@
-"""Where a free-busy-query places all-day events and floating times, and
-whether the events of a new calendar count as busy time.
-"""
+"""Where a free-busy-query places all-day events and floating times."""
 
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -14,13 +12,11 @@ from caldav.lib.error import DAVError
 
 from caldav_server_tester.checks import (
     CheckFreeBusyFloating,
-    CheckNewCalendarOpaque,
     _with_zone,
     busy_periods,
 )
 
 FLOATING = CheckFreeBusyFloating.FEATURE
-OPAQUE = CheckNewCalendarOpaque.FEATURE
 MARQUESAS = timezone(timedelta(hours=-9, minutes=-30))
 UTC = timezone.utc
 CALENDAR = ("BEGIN:VCALENDAR\r\n", "END:VCALENDAR\r\n")
@@ -183,7 +179,7 @@ def test_search_delay_is_waited_for(monkeypatch):
     assert waited == [7]
 
 
-@pytest.mark.parametrize("check_class", [CheckFreeBusyFloating, CheckNewCalendarOpaque])
+@pytest.mark.parametrize("check_class", [CheckFreeBusyFloating])
 def test_calendar_that_cannot_be_deleted_does_not_stop_it(check_class):
     cal = FakeCalendar()
     cal.delete = Mock(side_effect=DAVError("403 Forbidden"))
@@ -193,7 +189,7 @@ def test_calendar_that_cannot_be_deleted_does_not_stop_it(check_class):
     cal.delete.assert_called_once()
 
 
-@pytest.mark.parametrize("check_class", [CheckFreeBusyFloating, CheckNewCalendarOpaque])
+@pytest.mark.parametrize("check_class", [CheckFreeBusyFloating])
 @pytest.mark.parametrize("support", ["full", "unsupported"])
 def test_calendar_is_created_only_where_that_works(check_class, support):
     features = {"freebusy-query": {"support": "full"}, "create-calendar": {"support": support}}
@@ -351,7 +347,7 @@ def test_what_cannot_be_probed_is_unknown(cal):
     assert cal.deleted
 
 
-@pytest.mark.parametrize("check_class", [CheckFreeBusyFloating, CheckNewCalendarOpaque])
+@pytest.mark.parametrize("check_class", [CheckFreeBusyFloating])
 def test_a_calendar_that_cannot_be_created_is_unknown(check_class):
     checker = _checker({"freebusy-query": {"support": "full"}, "create-calendar": {"support": "full"}})
     check = check_class(checker)
@@ -375,31 +371,6 @@ def test_a_transparent_calendar_is_made_opaque():
 def test_an_opaque_that_cannot_be_set_does_not_stop_it():
     verdict, _ = _run(CheckFreeBusyFloating, FakeCalendar(refuse=("transp",)))
     assert verdict["support"] == "full"
-
-
-@pytest.mark.parametrize(
-    ("answer", "expected"),
-    [
-        ({}, "full"),
-        ({"tag": "{urn:ietf:params:xml:ns:caldav}opaque"}, "full"),
-        ({"tag": "{urn:ietf:params:xml:ns:caldav}transparent"}, "unsupported"),
-    ],
-)
-def test_new_calendar_opaque(answer, expected):
-    cal = Mock()
-    child = Mock(tag=answer.get("tag"))
-    cal.get_properties.return_value = (
-        {"{urn:ietf:params:xml:ns:caldav}schedule-calendar-transp": [child]} if answer else {}
-    )
-    verdict, check = _run(CheckNewCalendarOpaque, cal, {"create-calendar": {"support": "full"}})
-    assert verdict["support"] == expected
-    assert cal.get_properties.call_args.kwargs == {"parse_props": False}
-    cal.delete.assert_called_once()
-
-
-def test_new_calendar_opaque_is_unknown_where_none_can_be_created():
-    verdict, _ = _run(CheckNewCalendarOpaque, Mock(), {"create-calendar": {"support": "unsupported"}})
-    assert verdict["support"] == "unknown"
 
 
 def test_busy_periods_reads_duration_and_radicale_components():
