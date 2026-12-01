@@ -15,6 +15,38 @@ Once the caldav release that defines a feature is the floor in
 from caldav.compatibility_hints import FeatureSet
 
 FUTURE_FEATURES: dict[str, dict] = {
+    ## caldav PR 885 (https://github.com/python-caldav/caldav/pull/885)
+    "freebusy-query.floating": {
+        "description": "A free-busy-query (RFC 4791 section 7.10) places all-day events and events at a floating time in the time zone of the calendar's calendar-timezone property (section 5.2.2), as section 7.3 requires where the property is set, and also looks for them there.  'quirk' when it places them there but looks for them as if they were in UTC, so a range they overlap in that time zone only leaves them out (sabre/dav: Nextcloud, Baikal, Davis; also DAViCal); Calendar.freebusy_request() works around it by asking for a day more on each side and cutting the answer back (since https://github.com/python-caldav/caldav/pull/885; Principal.freebusy_request(), the RFC 6638 query through the schedule outbox, does not).  'unsupported' when it places them in another time zone, such as UTC.  'unknown' when the calendar-timezone property can't be set.",
+        "default": {"support": "full"},
+        "links": [
+            "https://datatracker.ietf.org/doc/html/rfc4791#section-7.3",
+            "https://datatracker.ietf.org/doc/html/rfc4791#section-7.10",
+            "https://datatracker.ietf.org/doc/html/rfc4791#section-5.2.2",
+        ],
+    },
+    "create-calendar.default-opaque": {
+        "type": "server-observation",
+        "description": "A newly created calendar is opaque: its schedule-calendar-transp property is missing, which RFC 6638 section 9.1 has taken as opaque, or is opaque, so its events count as busy time.  False when the server creates calendars transparent (Bedework 3), so their events are no busy time in a free-busy-query until the property is set to opaque.  RFC 6638 does not say what a new calendar should get, so this is an observation, not a feature; whether the property can be set is freebusy-query.schedule-calendar-transp.",
+        "default": {"value": True},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc6638#section-9.1"],
+    },
+    "freebusy-query.schedule-calendar-transp": {
+        "description": "The schedule-calendar-transp property of a calendar (RFC 6638 section 9.1) can be set to both transparent and opaque, is read back as set, and is respected by a free-busy-query (RFC 4791 section 7.10): the events of a transparent calendar are no busy time, those of an opaque one are.  'ungraceful' when setting a value is refused (RFC 6638 allows the property to be protected; Xandikos answers 403), 'unsupported' when a value set is not read back, or is read back but the busy time does not follow it (Baikal, Nextcloud, Davis, Cyrus, CCS): the property is meant for the busy time of RFC 6638, so the REPORT need not follow it.  'broken' when setting one value stores the other (Bedework 3: setting transparent, answered with success, makes a calendar opaque).  The behaviour says which value.  The same through the schedule outbox is scheduling.freebusy-query.schedule-calendar-transp.  What a new calendar has to begin with is create-calendar.default-opaque.",
+        "default": {"support": "full"},
+        "links": [
+            "https://datatracker.ietf.org/doc/html/rfc6638#section-9.1",
+            "https://datatracker.ietf.org/doc/html/rfc4791#section-7.10",
+        ],
+    },
+    "scheduling.freebusy-query.schedule-calendar-transp": {
+        "description": "The schedule-calendar-transp property of a calendar (RFC 6638 section 9.1) can be set to both transparent and opaque, is read back as set, and is respected where that section is about: the owner's busy time as a free-busy request through the schedule outbox (section 5) gives it, so the events of a transparent calendar are no busy time of the owner, those of an opaque one are.  Graded as freebusy-query.schedule-calendar-transp, the same for the free-busy-query REPORT, except that a value read back but not followed by the busy time is 'broken' here.  'unknown' with only one user configured, where that user is already busy at the time of the probe's event, and where the event is busy under neither value, as a server may count only the calendars in the free-busy set of the inbox; a refused, lost or wrongly stored value is still graded then.",
+        "default": {"support": "full"},
+        "links": [
+            "https://datatracker.ietf.org/doc/html/rfc6638#section-9.1",
+            "https://datatracker.ietf.org/doc/html/rfc6638#section-5",
+        ],
+    },
     ## caldav branch chore/hints-2026-11-22, not yet a PR
     "sync-token.deleted-rdate": {
         "description": "A sync token issued before an event with RDATE and no RRULE was deleted is still accepted after the delete (RFC 6578 section 3.5.2; whether the delete is reported is sync-token.delete).  Not under sync-token.delete: Bedework 5 does not report deletions, yet its tokens keep working.  'ungraceful' when every such older token is refused with an error that does not name DAV:valid-sync-token (OX App Suite 7.10.6: 400, CAL-4002 'Invalid recurrence rule [rule null]', as it stores such an event as a series without a rule), so incremental sync of that calendar never works again; get_objects_by_sync_token() falls back to a full listing.  An event with both RRULE and RDATE is not affected.",
