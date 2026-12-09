@@ -10508,7 +10508,9 @@ class CheckSchedulingInboxDelivery(Check):
         def _ours(item):
             try:
                 return probe_uid in str(item.data or "")
-            except Exception:
+            except Exception as exc:
+                ## An item read without an answer is no evidence either way
+                require_answer(exc)
                 return False
 
         new_items: list = []

@@ -31,7 +31,20 @@ def _item(url, data):
     return item
 
 
-def _probe(monkeypatch, ours_from_poll=1):
+class _UnreadableItem:
+    """An inbox item whose data the server never delivers."""
+
+    def __init__(self, url):
+        self.url = url
+
+    @property
+    def data(self):
+        from caldav.lib.error import DAVError
+
+        raise DAVError("503 Service Unavailable", status=503)
+
+
+def _probe(monkeypatch, ours_from_poll=1, unreadable=False):
     """Run the probe against an inbox where, after the invitation goes out, a
     real invitation turns up at once and the probe's own item from the
     ``ours_from_poll``-th poll on (never with None).  Returns the URLs the
@@ -70,6 +83,8 @@ def _probe(monkeypatch, ours_from_poll=1):
             "https://inbox.example.invalid/real.ics",
             "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nUID:board-meeting-42\r\nEND:VCALENDAR\r\n",
         )
+        if unreadable:
+            return [old, _UnreadableItem("https://inbox.example.invalid/ours.ics")]
         if ours_from_poll is None or len(polls) < ours_from_poll:
             return [old, real]
         return [old, real, ours]
@@ -112,3 +127,10 @@ def test_an_invitation_arriving_meanwhile_is_left_alone(monkeypatch, ours_from_p
 def test_someone_elses_invitation_is_no_evidence_of_delivery(monkeypatch) -> None:
     _, verdict = _probe(monkeypatch, None)
     assert verdict != "full"
+
+
+def test_an_inbox_item_read_without_an_answer_is_no_verdict(monkeypatch) -> None:
+    """A 503 reading the new item says nothing about delivery: the probe
+    must not read it as "not ours" and grade inbox-delivery unsupported."""
+    _, verdict = _probe(monkeypatch, unreadable=True)
+    assert verdict == "unknown"
