@@ -38,7 +38,7 @@ from caldav.lib.namespace import ns
 from caldav.lib.python_utilities import to_local
 from caldav.search import CalDAVSearcher
 
-from .checks_base import Check, asynchronous_delay, is_worse
+from .checks_base import Check, asynchronous_delay, is_worse, wait_for_search_index
 
 utc = timezone.utc
 
@@ -8245,6 +8245,146 @@ class CheckSubstringSearch(Check):
             self.set_feature(
                 "search.text.substring",
                 {"support": "ungraceful", "behaviour": f"{type(e).__name__}: {e}"},
+            )
+
+
+class CheckNegatedTextSearch(Check):
+    """
+    Checks whether a text-match with negate-condition="yes" (RFC 4791
+    section 9.7.5) is honoured: a prop-filter on SUMMARY with a negated
+    text-match should find the events whose SUMMARY does not contain the text.
+
+    A server ignoring the attribute returns the un-negated result set, the
+    complement of what was asked for.  The probe stores an event whose
+    SUMMARY is one word found in no other summary, so a server matching
+    whole values only (Zimbra) or whole words (Stalwart) finds it alone, and
+    compares three answers: every event, a plain text-match for that word,
+    and the same text-match negated.  Where the plain text-match does not
+    find just that event (Ox, SOGo and Robur ignore it, Bedework 3 and 5
+    find nothing), there is nothing to compare with.  Raw queries, so
+    neither the library's client-side filter nor its workarounds get in
+    between.  The collation is left to the server: which ones work is
+    search.text.case-*.
+    """
+
+    depends_on = {CheckSearch}
+    FEATURE = "search.text.negate"
+    features_to_be_checked = {FEATURE}
+    TARGET = "csc_negate_probe"
+    TEXT = "cscnegateprobe"
+    INDEX_WAITS = (1, 2, 4)
+
+    def _query(self, negate=None):
+        """A calendar-query for the events, filtered on SUMMARY unless ``negate`` is None"""
+        comp = cdav.CompFilter("VEVENT")
+        if negate is not None:
+            match = cdav.TextMatch(self.TEXT, negate=negate)
+            del match.attributes["collation"]
+            comp += cdav.PropFilter("SUMMARY") + match
+        return cdav.CalendarQuery() + [
+            dav.Prop() + [cdav.CalendarData()],
+            cdav.Filter() + (cdav.CompFilter("VCALENDAR") + comp),
+        ]
+
+    def _summaries(self, negate=None):
+        """UID to SUMMARY of the events a query finds; None for an event the
+        negated query need not find: one without a SUMMARY, or with a CLASS
+        other than PUBLIC"""
+        _, objects = self.checker.calendar._request_report_build_resultlist(self._query(negate), Event)
+        found = {}
+        for o in objects:
+            component = o.icalendar_component
+            summary = component.get("SUMMARY")
+            public = str(component.get("CLASS", "PUBLIC")).upper() == "PUBLIC"
+            found[str(component.get("UID", ""))] = str(summary) if summary is not None and public else None
+        return found
+
+    def _unknown(self, why):
+        self.set_feature(self.FEATURE, {"support": "unknown", "behaviour": f"cannot test, {why}"})
+
+    def _run_check(self):
+        start = datetime.now(tz=utc).replace(microsecond=0) + timedelta(days=1)
+        try:
+            event = self.checker.calendar.add_event(
+                uid=self.TARGET, summary=self.TEXT, dtstart=start, dtend=start + timedelta(hours=1)
+            )
+        except (DAVError, AuthorizationError) as e:
+            require_answer(e)
+            self._unknown(f"the probe event could not be stored: {type(e).__name__}: {e}")
+            return
+        try:
+            self._grade()
+        finally:
+            try:
+                event.delete()
+            except (DAVError, AuthorizationError):
+                logging.warning("%s: could not delete the probe event %s", self.FEATURE, self.TARGET)
+
+    def _grade(self):
+        try:
+            ## Before the listing too: Bedework 3 lags in plain listings
+            wait_for_search_index()
+            every = self._summaries()
+            plain = self._summaries(negate=False)
+            ## Stalwart indexes a new object for text search a moment after
+            ## storing it: the probe event is missing for a second or so
+            for wait in self.INDEX_WAITS:
+                if plain:
+                    break
+                time.sleep(wait)
+                plain = self._summaries(negate=False)
+        except (ReportError, DAVError) as e:
+            require_answer(e)
+            self._unknown(f"a plain text-match failed: {type(e).__name__}: {e}")
+            return
+        if set(plain) != {self.TARGET}:
+            self._unknown(f"a plain text-match on SUMMARY found {sorted(plain) or 'nothing'}, not just {self.TARGET}")
+            return
+        ## Events without a SUMMARY match neither query (RFC 4791 section
+        ## 9.7.2 wants the property defined), but are not held against a
+        ## server.  Nor are CONFIDENTIAL or PRIVATE ones: Zimbra matches no
+        ## text-match against them, plain or negated, which says nothing
+        ## about negate-condition.
+        expected = {uid for uid, summary in every.items() if summary is not None and uid != self.TARGET}
+        if self.TARGET not in every or not expected:
+            self._unknown("listing the events did not give the target and another event with a SUMMARY")
+            return
+        try:
+            negated = set(self._summaries(negate=True))
+        except (ReportError, DAVError) as e:
+            require_answer(e)
+            self.set_feature(
+                self.FEATURE,
+                {"support": "ungraceful", "behaviour": f"a negated text-match failed: {type(e).__name__}: {e}"},
+            )
+            return
+        if self.TARGET not in negated and expected <= negated:
+            self.set_feature(self.FEATURE)
+        elif negated == {self.TARGET}:
+            self.set_feature(
+                self.FEATURE,
+                {
+                    "support": "unsupported",
+                    "behaviour": "negate-condition is ignored: the un-negated result set comes back",
+                },
+            )
+        elif self.TARGET in negated and expected <= negated:
+            self.set_feature(
+                self.FEATURE,
+                {"support": "broken", "behaviour": "a negated text-match finds every event, the matching one too"},
+            )
+        elif not negated:
+            self.set_feature(self.FEATURE, {"support": "broken", "behaviour": "a negated text-match finds nothing"})
+        else:
+            missing = sorted(expected - negated)
+            wrong = " and the matching event" if self.TARGET in negated else ""
+            self.set_feature(
+                self.FEATURE,
+                {
+                    "support": "broken",
+                    "behaviour": f"a negated text-match finds {len(negated)} events{wrong}, "
+                    f"missing {len(missing)} of the {len(expected)} not matching: {', '.join(missing[:5])}",
+                },
             )
 
 

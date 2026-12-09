@@ -460,7 +460,7 @@ broad rather than deep.  These three items go deeper on the parts of RFC 4791
 
 | Status | Item | Deliverable | h | Issue |
 |---|---|---|---|---|
-| [ ] | 4.1 Negated searches | Probes for `negate-condition` on `text-match` (RFC 4791 §9.7.5): whether the server honours it, ignores it, or - the dangerous case - returns the un-negated result set | 4 | |
+| [x] | 4.1 Negated searches | Probes for `negate-condition` on `text-match` (RFC 4791 §9.7.5): whether the server honours it, ignores it, or - the dangerous case - returns the un-negated result set | 4 | |
 | [ ] | 4.2 Collations | Probes for the collations RFC 4791 §7.5 makes mandatory (`i;ascii-casemap`, `i;octet`), for what a server does with an unknown collation (`CALDAV:supported-collation` should give a precondition error, not silence), and for the `supported-collation-set` property | 4 | |
 | [ ] | 4.3 `prop-filter` and `param-filter` depth | Probes for parameter filtering and for multi-condition `prop-filter` composition, closing out `search.text.category.substring` from 2.2 | 2 | |
 
@@ -473,6 +473,11 @@ pass a collation, and i;ascii-casemap MUST be the default, this is not checked
 4.1 is the item with the highest chance of finding a real, damaging bug.  A
 server that silently ignores `negate-condition` returns *the complement of what
 the client asked for*, and no client-side sanity check would catch it.
+
+4.1 is done: `CheckNegatedTextSearch` probes `search.text.negate`.  No server
+reached in December 2026 returned the un-negated set; see the CHANGELOG for
+what was found.  Ox, SOGo and Robur ignore a plain SUMMARY text-match in a raw
+query, and Bedework 3 and 5 find nothing with one, so the probe abstains there.
 
 ---
 

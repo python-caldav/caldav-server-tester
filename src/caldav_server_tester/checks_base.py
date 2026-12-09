@@ -33,6 +33,24 @@ def asynchronous_delay(observed) -> int:
     return observed.get("delay") or 0
 
 
+def wait_for_search_index() -> None:
+    """Sleep for the rest of the search-cache delay since the last write.
+
+    For a search that needs the server's index (see ``_needs_search_index`` in
+    checker.py), sent where the wrap of ``CalDAVSearcher.search`` does not
+    see it: a raw REPORT.  Once paid, the next search owes nothing.
+    """
+    from caldav.search import CalDAVSearcher
+
+    delay = getattr(CalDAVSearcher, "_csc_search_delay", 0)
+    if not delay:
+        return
+    remaining = delay - (time.monotonic() - CalDAVSearcher._csc_last_write)
+    if remaining > 0:
+        time.sleep(remaining)
+        CalDAVSearcher._csc_last_write = time.monotonic() - delay
+
+
 ## Support levels that say the operation *does* happen, however badly.
 ## `is_supported()` is True for full and quirk only, and `accept_fragile=True`
 ## widens it to fragile; neither covers "ungraceful", which means the server

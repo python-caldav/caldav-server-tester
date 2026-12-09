@@ -15,6 +15,12 @@ Once the caldav release that defines a feature is the floor in
 from caldav.compatibility_hints import FeatureSet
 
 FUTURE_FEATURES: dict[str, dict] = {
+    ## caldav-server-tester roadmap item 4.1, not yet in caldav
+    "search.text.negate": {
+        "description": "A text-match with negate-condition=\"yes\" (RFC 4791 section 9.7.5) matches where the same text-match without it does not: a prop-filter on SUMMARY with a negated text-match finds the events whose SUMMARY does not contain the text.  'unsupported' when the attribute is ignored and the un-negated result set comes back: the complement of what was asked for, which nothing in the answer gives away.  'broken' when another set comes back, such as every event or none; 'ungraceful' when the query is refused.  'unknown' where a plain text-match does not find just the one event it should, so there is nothing to compare with (Ox, SOGo and Robur ignore it, Bedework 3 and 5 find nothing).  Events with a CLASS other than PUBLIC are not counted: Zimbra matches no text-match against them, plain or negated.  Where it is not set, it takes the value of search.text, as sub-features do.  A library path depends on it: where search.text is supported, a todo search with include_completed=False sends a negated text-match on STATUS to the server.  search() checks the negated operators (!contains, !=) client-side whatever this says (https://github.com/python-caldav/caldav/issues/568).",
+        "default": {"support": "full"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc4791#section-9.7.5"],
+    },
     ## caldav PR 885 (https://github.com/python-caldav/caldav/pull/885)
     "freebusy-query.floating": {
         "description": "A free-busy-query (RFC 4791 section 7.10) places all-day events and events at a floating time in the time zone of the calendar's calendar-timezone property (section 5.2.2), as section 7.3 requires where the property is set, and also looks for them there.  'quirk' when it places them there but looks for them as if they were in UTC, so a range they overlap in that time zone only leaves them out (sabre/dav: Nextcloud, Baikal, Davis; also DAViCal); Calendar.freebusy_request() works around it by asking for a day more on each side and cutting the answer back (since https://github.com/python-caldav/caldav/pull/885; Principal.freebusy_request(), the RFC 6638 query through the schedule outbox, does not).  'unsupported' when it places them in another time zone, such as UTC.  'unknown' when the calendar-timezone property can't be set.",

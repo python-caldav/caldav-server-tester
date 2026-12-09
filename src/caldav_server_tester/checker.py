@@ -9,7 +9,7 @@ import caldav
 from caldav.compatibility_hints import FeatureSet, write_delay
 
 from . import checks
-from .checks_base import Check, ProbedFeatureSet, takes_effect
+from .checks_base import Check, ProbedFeatureSet, takes_effect, wait_for_search_index
 
 ## HTTP methods that change server state.  A server without synchronous-write settles each of
 ## these asynchronously, so the checker sleeps after every such request.
@@ -129,13 +129,10 @@ def _delayed_search(self, *args, **kwargs):
     once a sleep has paid the delay, the next search owes nothing."""
     from caldav.search import CalDAVSearcher
 
-    delay = CalDAVSearcher._csc_search_delay
-    if delay:
+    if CalDAVSearcher._csc_search_delay:
         xml = CalDAVSearcher._csc_search_signature.bind_partial(self, *args, **kwargs).arguments.get("xml")
-        remaining = delay - (time.monotonic() - CalDAVSearcher._csc_last_write)
-        if remaining > 0 and (not CalDAVSearcher._csc_filtered_only or _needs_search_index(self, xml)):
-            time.sleep(remaining)
-            CalDAVSearcher._csc_last_write = time.monotonic() - delay
+        if not CalDAVSearcher._csc_filtered_only or _needs_search_index(self, xml):
+            wait_for_search_index()
     return CalDAVSearcher._csc_undelayed_search(self, *args, **kwargs)
 
 
