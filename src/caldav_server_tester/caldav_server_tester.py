@@ -6,10 +6,13 @@ This is the CLI - the "click" application
 TODO: make a new cli.py file with the bare-bones click logic.
 """
 
+import contextlib
 import importlib.metadata
 import inspect
 import logging
+import signal
 import sys
+import threading
 from pathlib import Path
 
 import click
@@ -128,6 +131,43 @@ def _resolve_check_list(run_checks, run_features):
     return all_checks
 
 
+## Signals that end a run: `kill`, and a closed terminal or dropped ssh session
+_STOP_SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
+
+
+@contextlib.contextmanager
+def _stop_signals_as_exit():
+    """Turn SIGTERM and SIGHUP into SystemExit for the duration of the block.
+
+    Python's default handling of both ends the process on the spot, without
+    running finally blocks: a plain ``kill`` or a closed terminal would skip
+    the cleanup and the probes' own restores of the calendar properties they
+    change.  SystemExit unwinds through them as Ctrl-C does.
+
+    Yields a function that ignores the signals from then on, for the cleanup:
+    a second signal must not cut that short.  Only the main thread may set a
+    handler.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield lambda: None
+        return
+
+    def _exit(signum, frame):
+        raise SystemExit(128 + signum)
+
+    def _ignore():
+        for signum in _STOP_SIGNALS:
+            signal.signal(signum, signal.SIG_IGN)
+
+    previous = {signum: signal.signal(signum, _exit) for signum in _STOP_SIGNALS}
+    try:
+        yield _ignore
+    finally:
+        for signum, handler in previous.items():
+            ## None: a handler not set from Python, which cannot be set back
+            signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+
+
 def _run_lifecycle(
     conn, run_checks, run_features, verbose, output_format, show_diff, no_cleanup, calendar=None, extra_clients=None
 ):
@@ -139,6 +179,7 @@ def _run_lifecycle(
       * a cleanup that itself raises (e.g. a server answering the calendar
         DELETE with 500) does not swallow the report.
     The original exception, if any, still propagates after cleanup+report.
+    A SIGTERM or SIGHUP unwinds the same way (see _stop_signals_as_exit).
     """
     all_checks = _resolve_check_list(run_checks, run_features)
 
@@ -146,18 +187,20 @@ def _run_lifecycle(
     if calendar:
         obj.expected_features.set_feature("test-calendar.compatibility-tests", {"name": calendar})
 
-    try:
-        if not all_checks:
-            obj.check_all()
-        for check in all_checks:
-            obj.check_one(check)
-    finally:
-        if not no_cleanup:
-            try:
-                obj.cleanup(force=True)
-            except Exception as exc:
-                logging.warning("Cleanup failed; test fixtures may remain on the server: %s", exc)
-        _emit_report(obj, verbose, output_format, show_diff)
+    with _stop_signals_as_exit() as ignore_stop_signals:
+        try:
+            if not all_checks:
+                obj.check_all()
+            for check in all_checks:
+                obj.check_one(check)
+        finally:
+            ignore_stop_signals()
+            if not no_cleanup:
+                try:
+                    obj.cleanup(force=True)
+                except Exception as exc:
+                    logging.warning("Cleanup failed; test fixtures may remain on the server: %s", exc)
+            _emit_report(obj, verbose, output_format, show_diff)
 
 
 def _emit_report(obj, verbose, output_format, show_diff):
