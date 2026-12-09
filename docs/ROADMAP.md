@@ -8,17 +8,18 @@
 &nbsp;&nbsp;
 [<img src="https://nlnet.nl/image/logos/NGI0Core_tag.svg" alt="NGI Zero Core Logo" width="20%" />](https://nlnet.nl/core)
 
-This project is funded through the [NGI Zero Core](https://nlnet.nl/core) fund, a
+This project was funded through the [NGI Zero Core](https://nlnet.nl/core) fund, a
 fund established by [NLnet](https://nlnet.nl/) with financial support from the
 European Commission's [Next Generation Internet](https://ngi.eu/) programme, under
 the aegis of DG Communications Networks, Content and Technology.
 
-The funded scope is **80 hours**, plus a separately budgeted **20 hours of
+The funded scope was **80 hours**, plus a separately budgeted **20 hours of
 documentation work** carried out by another person.  The documentation hours
-are not counted inside the 80 and are not planned in this document; the phases
-below are the 80.
+were not counted inside the 80 and are not planned in this document; the phases
+below are the plan for those 80.  The project has since left the funding agreement, in favour
+of continued heavy use of AI code generation; see [AI-POLICY.md](../AI-POLICY.md).
 
-The v1.3.0 release itself is included in those 80 hours.  It was originally intended to be done before the funding period, but it's been dragging on - reviews, review fixes, running the checks and understanding how things break can take a lot of time.  8 hours was budgeted for the v1.3.0-release + server testing, in reality several working days was spent.
+The v1.3.0 release itself was included in those 80 hours.  It was originally intended to be done before the funding period, but it dragged on - reviews, review fixes, running the checks and understanding how things break can take a lot of time.  8 hours was budgeted for the v1.3.0-release + server testing, in reality several working days were spent.
 
 ### How to read this document
 
@@ -578,12 +579,12 @@ of its own - it carries a TODO saying it should be split into three files, anoth
 saying the definition database should perhaps move out of Python entirely, and a
 review document ([`caldav/docs/design/TODO_COMPATIBILITY_HINTS.md`](https://github.com/python-caldav/caldav/blob/master/docs/design/TODO_COMPATIBILITY_HINTS.md))
 listing an inverted boolean branch and a redundant derivation call.  **None of
-that is funded here.**  This roadmap budgets only the per-feature library edits
+that was funded here.**  This roadmap budgets only the per-feature library edits
 its own probes require.
 
 **Mitigation:** state the boundary, as above, rather than discovering it halfway
 through Phase 2.  If the library-side cleanup turns out to block a probe, the
-blocking part is raised against the caldav grant rather than absorbed silently.
+blocking part was to be raised against the caldav grant rather than absorbed silently.
 
 ### A wrong verdict is worse than no verdict, and this project ships verdicts
 
@@ -593,7 +594,7 @@ false `full` disables a workaround a user needs; a false `unsupported` disables 
 feature that works.  Both are silent.
 
 **Mitigation:** constraint 2 above, item 1.1 as a one-off sweep, and item 5.3 as
-the standing guard.  It is also why Phase 5 is inside the funded scope rather
+the standing guard.  It is also why Phase 5 was inside the funded scope rather
 than deferred: the coverage number on `checks.py` is a proxy for how many probes
 have ever been exercised against a known answer.
 
@@ -610,9 +611,8 @@ means the gains cannot erode afterwards.
 
 ### Maintainer bandwidth
 
-The primary maintainer maintains several packages, several of them NLnet-funded,
-alongside other priorities in life.  It is a real risk that time runs out before
-the funds do.
+The primary maintainer maintains several packages alongside other priorities in
+life.  Without the funding, it is a real risk that the phases are done slowly.
 
 **Mitigation:** the five phases are independent of one another - Phase 3 does not
 need Phase 2, and Phase 4 does not need Phase 3 - so partial delivery is
@@ -623,8 +623,8 @@ today.  There are other developers in the pycal pool who may pick up pieces.
 
 ## Beyond the funded scope
 
-Everything below is within the project's ambition but **outside the 80 funded
-hours**.  The maintainer intends to continue developing the tool with or without
+Everything below is within the project's ambition but was **outside the 80
+funded hours**.  The maintainer intends to continue developing the tool without
 funding, though the first priority will always be to get food on the table.
 
 | Item | Rough estimate | Notes |
