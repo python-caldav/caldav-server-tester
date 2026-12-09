@@ -295,7 +295,8 @@ The tool **will**, while it runs:
   ahead), a few in the year 2000 and one in 2099;
 - change the calendar's display name, `calendar-color` and `calendar-order`
   for a few seconds each (up to about a minute on a slow server) and then put
-  the old values back;
+  the old values back, removing one the calendar did not have.  A property
+  whose value cannot be read is not probed;
 - create and delete throwaway calendars of its own (where the server allows
   it), in your account and in the second one, all with an id or name starting
   with `csc-`, `csc_` or `caldav-server-checker`, or `testcalendar-` followed

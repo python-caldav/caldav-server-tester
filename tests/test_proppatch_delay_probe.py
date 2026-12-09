@@ -44,6 +44,8 @@ def _checker(
         )
     client.features = features
     client.request = Mock(return_value="response")
+    ## a property the calendar lacked is removed again
+    client.proppatch.return_value = Mock(status=207, all_statuses_ok=lambda: True)
     checker = ServerQuirkChecker(client, debug_mode=None)
     checker.principal = Mock()
     checker._checks_run.add(PrepareCalendar)
@@ -153,6 +155,20 @@ class TestProppatchDelay:
         with pytest.raises(KeyboardInterrupt):
             CheckProppatchDelay(checker)._run_check()
         assert state["writes"][-1][0] == "My calendar"
+
+    def test_a_calendar_without_a_display_name_gets_none_back(self, monkeypatch) -> None:
+        """Restored as an empty name, it would show up as one."""
+        checker, state = _checker(monkeypatch, stale_reads=0, name=None)
+        bodies = []
+
+        def proppatch(url, body, *largs):
+            bodies.append(body.decode() if isinstance(body, bytes) else str(body))
+            return Mock(status=207, all_statuses_ok=lambda: True)
+
+        checker.calendar.client.proppatch.side_effect = proppatch
+        _run(checker)
+        assert [value for value, _ in state["writes"] if not str(value).startswith("csc proppatch probe")] == []
+        assert len(bodies) == 1 and "remove" in bodies[0] and "displayname" in bodies[0]
 
     def test_a_name_left_by_an_interrupted_run_is_not_restored(self, monkeypatch) -> None:
         """A run killed between the rename and the restore left the probe name

@@ -17,6 +17,8 @@ from caldav.lib.error import DAVError
 
 from caldav_server_tester.checks import CheckCalendarProperties
 
+from .fake_proppatch import removing
+
 HEX = re.compile(r"^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$")
 
 
@@ -40,6 +42,7 @@ def _grade(store_color: Callable[[dict, str], None], original: str | None = "#CE
     cal = Mock()
     cal.set_properties.side_effect = set_properties
     cal.get_properties.side_effect = lambda els: {el.tag: stored.get(el.tag) for el in els}
+    cal.client.proppatch.side_effect = removing(stored)
 
     checker = Mock()
     checker._features_checked = FeatureSet()
@@ -48,7 +51,7 @@ def _grade(store_color: Callable[[dict, str], None], original: str | None = "#CE
     checker.expected_features = FeatureSet()
     checker.calendar = cal
     CheckCalendarProperties(checker)._run_check()
-    assert stored.get(ical.CalendarColor.tag) in ((None, "") if original is None else (original,))
+    assert stored.get(ical.CalendarColor.tag) == original
     return checker._features_checked
 
 

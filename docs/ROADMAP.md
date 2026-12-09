@@ -163,7 +163,9 @@ like the tool's own are swept.  The audit for it found and fixed three gaps: the
 inbox-delivery probe deleted every item arriving in the second account's inbox
 while it waited, a SIGTERM or SIGHUP skipped cleanup and the property restores,
 and the `create-calendar.auto` probe left a calendar the sweep did not
-recognise.  Tests pin what the tool deletes and puts back.  That every UID it
+recognise.  Its review found a fourth: the property probes put back a property
+the calendar did not have as an empty value, and overwrote one whose value they
+could not read.  Tests pin what the tool deletes and puts back.  That every UID it
 writes starts with `csc_` is pinned as far as tests can reach: every probe is
 run against a recording mock, which checks the writes it gets to, and a scan of
 the probe module checks the literal UIDs and calendar ids.  The dates of the
