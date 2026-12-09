@@ -52,10 +52,13 @@ def _probe(monkeypatch: pytest.MonkeyPatch, server=_honest, visible=tuple(EVENTS
         case_sensitive = self._property_case_sensitive.get("summary", True)
         return [_event(uid) for uid in server(text, case_sensitive, visible)]
 
-    monkeypatch.setattr(CalDAVSearcher, "search", search)
     client = Mock()
     client.features = FeatureSet({})
+    ## Built before the patch: the first checker in a process wraps
+    ## CalDAVSearcher.search once, and would otherwise wrap this fake
+    ## and leave the class without its wrapper for later tests.
     checker = ServerQuirkChecker(client, debug_mode=None)
+    monkeypatch.setattr(CalDAVSearcher, "search", search)
     checker.calendar = Mock()
     CheckCaseSensitiveSearch(checker)._run_check()
     return checker
