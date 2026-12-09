@@ -272,6 +272,88 @@ class TestRunLifecycle:
         mock_obj.cleanup.assert_called_once()
         mock_emit.assert_called_once()
 
+    def test_ctrl_c_still_cleans_up(self) -> None:
+        """An interrupted run must not leave probe values on the user's calendar."""
+        mock_obj = Mock()
+        mock_obj.check_all.side_effect = KeyboardInterrupt
+        with (
+            patch.object(cst, "ServerQuirkChecker", return_value=mock_obj),
+            patch.object(cst, "_emit_report"),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                cst._run_lifecycle(**self._kwargs())
+
+        mock_obj.cleanup.assert_called_once()
+
+    @pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+    def test_a_signal_still_cleans_up(self, signame) -> None:
+        """Python's default SIGTERM and SIGHUP end the process without running
+        finally blocks: a plain `kill`, a closed terminal or a dropped ssh
+        session skipped both the cleanup and the probes' own restores of
+        calendar properties."""
+        import os
+        import signal
+
+        signum = getattr(signal, signame)
+        mock_obj = Mock()
+        mock_obj.check_all.side_effect = lambda: os.kill(os.getpid(), signum)
+        before = signal.getsignal(signum)
+        with (
+            patch.object(cst, "ServerQuirkChecker", return_value=mock_obj),
+            patch.object(cst, "_emit_report"),
+        ):
+            with pytest.raises(SystemExit):
+                cst._run_lifecycle(**self._kwargs())
+
+        mock_obj.cleanup.assert_called_once()
+        assert signal.getsignal(signum) is before
+
+    def test_a_second_signal_does_not_cut_the_cleanup_short(self) -> None:
+        import os
+        import signal
+
+        mock_obj = Mock()
+        mock_obj.check_all.side_effect = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        finished = []
+
+        def cleanup(force):
+            os.kill(os.getpid(), signal.SIGTERM)
+            finished.append(True)
+
+        mock_obj.cleanup.side_effect = cleanup
+        with (
+            patch.object(cst, "ServerQuirkChecker", return_value=mock_obj),
+            patch.object(cst, "_emit_report") as mock_emit,
+        ):
+            with pytest.raises(SystemExit):
+                cst._run_lifecycle(**self._kwargs())
+
+        assert finished
+        mock_emit.assert_called_once()
+
+    def test_a_handler_python_did_not_install_is_restored_as_the_default(self) -> None:
+        """signal.signal() answers None for a handler not set from Python,
+        and refuses None when it is handed back."""
+        import signal
+
+        calls = []
+
+        def fake_signal(signum, handler):
+            if handler is None:
+                raise TypeError("signal handler must be signal.SIG_IGN, signal.SIG_DFL, or a callable object")
+            calls.append((signum, handler))
+            return None
+
+        mock_obj = Mock()
+        with (
+            patch.object(cst, "ServerQuirkChecker", return_value=mock_obj),
+            patch.object(cst, "_emit_report"),
+            patch.object(cst.signal, "signal", side_effect=fake_signal),
+        ):
+            cst._run_lifecycle(**self._kwargs())
+
+        assert (signal.SIGTERM, signal.SIG_DFL) in calls
+
     def test_no_cleanup_skips_cleanup_but_still_reports(self) -> None:
         mock_obj = Mock()
         with (

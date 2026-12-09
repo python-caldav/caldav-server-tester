@@ -13,6 +13,8 @@ from caldav.compatibility_hints import FeatureSet
 
 from caldav_server_tester.checks import CheckCalendarProperties
 
+from .fake_proppatch import removing
+
 
 def waits_seen(measured: int | None, configured: int | None) -> set:
     """Run the colour/order probes; return the delays the library was given."""
@@ -29,6 +31,7 @@ def waits_seen(measured: int | None, configured: int | None) -> set:
 
     cal.set_properties.side_effect = set_properties
     cal.get_properties.side_effect = lambda elements: {el.tag: stored.get(el.tag) for el in elements}
+    cal.client.proppatch.side_effect = removing(stored)
 
     checker = Mock()
     checker._features_checked = FeatureSet()

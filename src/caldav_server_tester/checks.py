@@ -26,6 +26,7 @@ from caldav.lib.error import (
     AuthorizationError,
     DAVError,
     NotFoundError,
+    PropsetError,
     PutError,
     RateLimitError,
     ReportError,
@@ -784,6 +785,10 @@ class CheckMakeDeleteCalendar(Check):
     ## The cal_id the make/delete probe uses.  Prefixed so the cleanup sweep
     ## recognises it (see checker.PROBE_CALENDAR_PREFIXES).
     MKDEL_CAL_ID = "caldav-server-checker-mkdel-test"
+    ## The cal_id looked at to see whether a server makes a calendar on
+    ## access.  Where it does, the calendar is deleted again; prefixed for the
+    ## sweep, should that fail.
+    AUTO_CREATE_CAL_ID = "caldav-server-checker-auto-create-test"
 
     @staticmethod
     def _with_empty_207(behaviour, empty_207) -> str:
@@ -1206,11 +1211,30 @@ class CheckMakeDeleteCalendar(Check):
                 if attempt + 1 < self.RETRY_ATTEMPTS:
                     time.sleep(1)
 
+    def _remove_auto_created(self, cal) -> None:
+        """Delete the calendar the create-calendar.auto lookup made, if it
+        provably is that: listed under the probe's own cal_id, and empty.
+
+        A server could as well map an unknown path onto a calendar that
+        exists - one of the user's - and the lookup alone cannot tell the
+        two apart.  Where in doubt it stays; its cal_id is in the sweep.
+        """
+        try:
+            listed = any(
+                unquote(urlsplit(str(other.url)).path).rstrip("/").rsplit("/", 1)[-1] == self.AUTO_CREATE_CAL_ID
+                for other in self.checker.principal.calendars()
+            )
+            if listed and not list(cal.get_objects()):
+                cal.delete()
+        except Exception:
+            pass
+
     def _probe_make_delete(self):
         try:
-            cal = self.checker.principal.calendar(cal_id="this_should_not_exist")
+            cal = self.checker.principal.calendar(cal_id=self.AUTO_CREATE_CAL_ID)
             cal.events()
             self.set_feature("create-calendar.auto")
+            self._remove_auto_created(cal)
         except DAVError as exc:
             ## Any DAV-level error (404 NotFound, 403 robur, ReportError, or the
             ## 500 some servers return) just means the non-existent calendar was
@@ -4442,6 +4466,32 @@ def proppatch_margin(check, measured) -> int:
     return max(2 * (measured or 0), configured)
 
 
+class _Remove(BaseElement):
+    tag = ns("D", "remove")
+
+
+def remove_property(cal, element) -> None:
+    """PROPPATCH-remove ``element`` (a class) from ``cal``.
+
+    How a probe puts back a property the calendar did not have: setting it
+    to an empty value leaves an empty property, which is not what was there.
+    The library has no call for it, so the request is built here.  Raises
+    PropsetError when the server refuses.
+    """
+    root = dav.PropertyUpdate() + (_Remove() + (dav.Prop() + element()))
+    response = cal.client.proppatch(str(cal.url), DAVObject._build_xml_body(cal, root))
+    if response.status >= 400 or (response.status == 207 and not response.all_statuses_ok()):
+        raise PropsetError(f"removing {element.tag} answered {response.status}")
+
+
+def restore_property(cal, element, original) -> None:
+    """Put ``element`` back to ``original``, removing it where that is None."""
+    if original is None:
+        remove_property(cal, element)
+    else:
+        cal.set_properties([element(original)])
+
+
 class CheckProppatchDelay(Check):
     """Is a PROPPATCH observable once the server has answered it?
 
@@ -4531,7 +4581,7 @@ class CheckProppatchDelay(Check):
                 with contextlib.ExitStack() as stack:
                     if margin := proppatch_margin(self, waited):
                         stack.enter_context(proppatch_wait(cal.client, {"support": "unsupported", "delay": margin}))
-                    cal.set_properties([dav.DisplayName(original or "")])
+                    restore_property(cal, dav.DisplayName, original)
             except (DAVError, AuthorizationError):
                 logging.warning("Could not restore the display name of %s after probing it", cal.url)
 
@@ -4627,10 +4677,15 @@ class CheckCalendarProperties(Check):
     depends_on = {PrepareCalendar, CheckProppatchDelay}
     features_to_be_checked = {"calendar-color", "calendar-color.name", "calendar-order"}
     _seen_values: dict[str, set]
+    _originals: dict
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._seen_values = {}
+        ## What each property was before the first probe of it: the colour
+        ## probes share one, and a server applying the restore late would
+        ## hand the second probe the first one's probe value instead
+        self._originals = {}
 
     def _run_check(self) -> None:
         cal = self.checker.calendar
@@ -4651,10 +4706,19 @@ class CheckCalendarProperties(Check):
         ## user's real calendar (it is the documented mode for servers without
         ## MKCALENDAR), and silently repainting it would be exactly the kind of
         ## damage the rest of this tool takes care to avoid.
-        try:
-            original = cal.get_properties([element()]).get(element.tag)
-        except (DAVError, AuthorizationError):
-            original = None
+        if element.tag in self._originals:
+            original = self._originals[element.tag]
+        else:
+            try:
+                original = cal.get_properties([element()]).get(element.tag)
+            except (DAVError, AuthorizationError) as exc:
+                ## Without the value it had, it cannot be put back: not written
+                self.set_feature(
+                    feature,
+                    {"support": "unknown", "behaviour": f"cannot test, the value to put back cannot be read ({exc})"},
+                )
+                return
+            self._originals[element.tag] = original
         ## every value this property has shown so far, in this probe or an
         ## earlier one: a server that answers a write with one of them has
         ## not stored what was written, nor a version of it
@@ -4711,12 +4775,11 @@ class CheckCalendarProperties(Check):
     def _restore(self, element, original, cal) -> None:
         """Put the property back the way the probe found it.
 
-        A calendar that had no such property keeps none: the empty value is
-        what a client sends to clear it, and a server that refuses either way
-        leaves us no better option than the warning.
+        A calendar that had no such property has it removed again; a server
+        that refuses leaves us no better option than the warning.
         """
         try:
-            cal.set_properties([element(original if original is not None else "")])
+            restore_property(cal, element, original)
         except (DAVError, AuthorizationError):
             logging.warning(
                 "Could not restore %s on %s after probing it; it may be left at the probe value",
@@ -10181,20 +10244,28 @@ class CheckSchedulingInboxDelivery(Check):
         ## Poll for up to 30 seconds before concluding that inbox delivery is unsupported:
         ## some servers (e.g. Davis, DAViCal) deliver scheduling messages asynchronously,
         ## and deleting the probe event before polling would race with that delivery.
-        new_items: set = set()
+        ## Only an item carrying the probe's UID counts, and only that one is
+        ## deleted: a real invitation landing in the same window is the
+        ## user's, and says nothing about the probe's delivery.
+        def _ours(item):
+            try:
+                return probe_uid in str(item.data or "")
+            except Exception:
+                return False
+
+        new_items: list = []
         try:
             for _ in range(30):
-                inbox_after = {item.url for item in inbox.get_items()}
-                new_items = inbox_after - inbox_before
+                new_items = [item for item in inbox.get_items() if item.url not in inbox_before and _ours(item)]
                 if new_items:
                     break
                 time.sleep(1)
             if new_items:
-                ## Clean up the inbox item(s) using the attendee's client
+                ## Clean up the probe's inbox item using the attendee's client
                 attendee_client = attendee_principal.client
-                for url in new_items:
+                for item in new_items:
                     try:
-                        DAVObject(client=attendee_client, url=url).delete()
+                        DAVObject(client=attendee_client, url=item.url).delete()
                     except Exception:
                         pass
                 self.set_feature("scheduling.mailbox.inbox-delivery", True)

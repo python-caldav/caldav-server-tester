@@ -34,10 +34,18 @@ This release works with caldav 3.7.0: the tester carries the definitions of the 
 - **`save-load.icalendar.tzid-link`** - whether an event whose TZID is a tz database link name (Europe/Oslo, a link to Europe/Berlin), sent with its VTIMEZONE, is stored with that TZID.  Bedework 5 refuses it with 403 `unknownTimezone` (`ungraceful`); `quirk` where it is stored as Europe/Berlin, `unsupported` where another TZID comes back.  A refusal or another TZID counts only where the same event in Europe/Berlin is stored and kept as such.  caldav does not define this feature yet, so the tester adds its definition itself until a caldav release has it.
 - **`save-load.todo.dtstart-without-due`** - whether a task with a DTSTART and no DUE keeps its DTSTART, and if not, whether a DUE beside it makes a difference.  Zimbra drops it, but keeps it beside a DUE.  caldav does not define this feature yet, so the tester adds its definition itself until a caldav release has it.
 
+### Changed
+
+- `USAGE.md` states what the tool will and will not touch when `--caldav-calendar` names a calendar with real data in it, and what can still go wrong, in place of "should be safe".
+
 ### Fixed
 
 - **`well-known`** uses the configured proxy, TLS settings (`ssl_verify_cert`, `ssl_cert`), timeout and client headers.  It ignored them and waited 10 seconds at most, so a self-signed server or one reached through a proxy could be graded `unknown` ("request failed") although its discovery works.  The probe also no longer sends credentials from `~/.netrc` or the login's cookies.
 - **`save.etag`**: an ETag sent without its quotes (Robur) is a `quirk`, "unquoted", where the quoted form works in If-Match: caldav after 3.7.0 quotes it (with 3.7.0 a client still sends it bare).  It was graded `broken`, as a malformed etag.
+- The probes of the display name, `calendar-color` and `calendar-order` remove a property the calendar did not have when they are done, instead of leaving it set to an empty value, and leave a property whose value cannot be read alone (`unknown`) instead of overwriting it with nothing to put back.  `calendar-color.name` no longer takes a colour the server has not finished putting back for the original.
+- On a server that makes a calendar when a client merely looks one up, the run no longer leaves a calendar called `this_should_not_exist` behind on the account: the probe deletes it again where it is provably the probe's (listed under the probe's id, and empty), under a name the cleanup also recognises.  One left by an earlier run has to be deleted by hand.
+- A run stopped with `kill` (SIGTERM), or by closing its terminal or ssh session (SIGHUP), cleans up and puts back the calendar properties it was probing, as one stopped with Ctrl-C does.  It used to end on the spot, leaving test data and possibly a renamed or recoloured calendar behind.
+- The inbox-delivery probe deletes only its own item from the second user's schedule inbox.  It used to delete everything that arrived there while it waited (up to 30 seconds), a real invitation included.
 - A checker calendar left renamed to "csc proppatch probe ..." by an interrupted run gets its own name back; every later run used to restore the probe name instead.
 - **`save-load.event.recurrences.exception`** is graded on a GET of the stored event, not on what a search returned.  Bedework 3.10 and 5 were reported as not storing the exception, while it was only the search that left it out.
 - A probe for a feature the installed caldav does not know no longer aborts the whole run.  The check logs a warning and loses that feature only, and a check reading it gets "unknown"; a check with no other feature is not run.

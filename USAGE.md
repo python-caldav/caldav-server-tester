@@ -269,9 +269,66 @@ testing (unless `--no-cleanup` is used).
 
 For servers that do not support `MKCALENDAR`, you must specify a calendar
 to use via `--caldav-calendar <display-name>`.  All test data will be
-deleted from the server after use.  It's best to provide the check
-script with a dedicated calendar for the checking, but running the
-checks towards your personal calendar should be safe.
+deleted from the server after use.  A dedicated, empty calendar is still the
+best choice, but the tool is designed to be pointed at a calendar holding real
+data, within the limits below.
+
+### Running against a calendar with real data
+
+When `--caldav-calendar` names a calendar that already exists, the tool
+**will not**:
+
+- delete, rename or re-create that calendar, nor any other calendar you made
+  (see the naming caveat below);
+- delete, change or move any object in it except its own test objects, which
+  all have a UID starting with `csc_` - your events, tasks and journals are
+  told apart from them by that prefix alone;
+- delete anything from the second account's schedule inbox (see
+  [Configuring multiple accounts](#configuring-multiple-accounts)) but the
+  invitation it sent there itself.
+
+The tool **will**, while it runs:
+
+- store test objects in the calendar - other clients syncing it see them
+  until the run ends, a phone included.  Most are dated between January and
+  June of next year; a few are near the present (tomorrow, and 30 to 45 days
+  ahead), a few in the year 2000 and one in 2099;
+- change the calendar's display name, `calendar-color` and `calendar-order`
+  for a few seconds each (up to about a minute on a slow server) and then put
+  the old values back, removing one the calendar did not have.  A property
+  whose value cannot be read is not probed;
+- create and delete throwaway calendars of its own (where the server allows
+  it), in your account and in the second one, all with an id or name starting
+  with `csc-`, `csc_` or `caldav-server-checker`, or `testcalendar-` followed
+  by a UUID;
+- with a second account configured, send invitations to it, which the server
+  may also e-mail to that account's address.  The scheduling messages this
+  sets off - the invitation, and replies and cancellations the server sends
+  back to your account - can stay in either account's schedule inbox.  The
+  test objects' other attendees are at `example.com` addresses.
+
+What can still go wrong:
+
+- **The run is cut off hard.**  Ctrl-C, `kill` and closing the terminal let
+  the tool clean up and put the properties back first; `kill -9`, a crash of the machine or a lost
+  connection do not.  Test objects then stay in the calendar until the next
+  run or `--cleanup-only` removes them, and the calendar may be left with a
+  probe colour or order, or renamed to `csc proppatch probe ...`.  A renamed
+  calendar is no longer found under its name: rename it back by hand.
+  `--cleanup-only` removes test objects only, not property changes or
+  throwaway calendars; the next full run sweeps the throwaway calendars.
+- **The server cannot delete, or deletes slowly.**  Where a DELETE fails the
+  object stays (a warning says so), and a server that keeps deleted objects in
+  a trash bin (Nextcloud) keeps the test objects there.
+- **A property cannot be put back.**  If the server refuses the restore, a
+  warning names the property; if the connection fails during it, the run
+  stops with that error.  Either way the property is left at the probe value.
+- **`--no-cleanup`** leaves the test objects in your calendar on purpose.
+- **Naming.**  Any calendar in the account whose id or display name starts with
+  `csc-`, `csc_` or `caldav-server-checker` (or is `testcalendar-` followed by a
+  UUID) is taken for a leftover of the tool and deleted at the end of a run -
+  except the one named by `--caldav-calendar`.  Do not give your own calendars
+  such names.
 
 Test data is placed in the **next calendar year**, keeping it in the near
 future so that servers which restrict their search window (e.g. OX App Suite

@@ -148,18 +148,30 @@ because everything in Phases 2-4 inherits the infrastructure it fixes.
 |---|---|---|---|---|
 | [x] | 1.0 Release v1.3.0 | The `[Unreleased]` changelog section closed, the release cut and published to PyPI | 4 | |
 | [x] | 1.1 Re-run the fleet, correct the profiles | A full run against every reachable server in the 22-profile fleet on the v1.3.0 code, with each disagreement between the run and the stored profile resolved as either a corrected profile entry or a fixed probe | 4 | |
-| [ ] wip | 1.2 Safe against a production calendar | Either a documented guarantee of what the tool will and will not delete when `--caldav-calendar` names a real calendar, backed by tests, or a documented verdict that the guarantee cannot be made and a loud refusal to run without an explicit override | 4 | |
+| [x] | 1.2 Safe against a production calendar | Either a documented guarantee of what the tool will and will not delete when `--caldav-calendar` names a real calendar, backed by tests, or a documented verdict that the guarantee cannot be made and a loud refusal to run without an explicit override | 4 | |
 | [ ] wip | 1.3 Feature taxonomy and the `lookup.*` rename | [`docs/TODO.md`](TODO.md)'s rename carried out across both repositories in one landing: `non-existing-raises-not-found` → `lookup.not-found`, the `lookup.get-by-url` question decided either way, and the `url.*` / `lookup.*` split stated in the feature descriptions | 2 | |
 
 **Status after v1.3.0.**  1.0 and 1.1 are done: the release is cut, and the
 checker has been run against every reachable server in the fleet except Posteo,
 where the account has to be funded before more testing, with the profile
-corrections landed in the caldav library.  1.2 is half done.  The code now refuses to delete a
-calendar the user named, only ever deletes objects whose UID starts with `csc_`,
-spares user calendars in the probe-calendar sweep and restores `calendar-color`
-and `calendar-order` after probing them, and unit tests pin all of that.  What is
-missing is the documented guarantee: `USAGE.md` still only says that running
-against a personal calendar "should be safe".  1.3 has groundwork only:
+corrections landed in the caldav library.  1.2 is done, as a guarantee with
+stated limits rather than a refusal: `USAGE.md` ("Running against a calendar
+with real data") says what the tool will and will not touch in a calendar named
+by `--caldav-calendar`, and what can still go wrong - a hard kill or lost
+connection leaves test objects and possibly a probe display name, colour or
+order behind; a server that cannot delete keeps the objects; calendars named
+like the tool's own are swept.  The audit for it found and fixed three gaps: the
+inbox-delivery probe deleted every item arriving in the second account's inbox
+while it waited, a SIGTERM or SIGHUP skipped cleanup and the property restores,
+and the `create-calendar.auto` probe left a calendar the sweep did not
+recognise.  Its review found a fourth: the property probes put back a property
+the calendar did not have as an empty value, and overwrote one whose value they
+could not read.  Tests pin what the tool deletes and puts back.  That every UID it
+writes starts with `csc_` is pinned as far as tests can reach: every probe is
+run against a recording mock, which checks the writes it gets to, and a scan of
+the probe module checks the literal UIDs and calendar ids.  The dates of the
+test objects and the scheduling messages left in inboxes are documented, not
+pinned.  1.3 has groundwork only:
 `non-existing-raises-not-found.collection` was split out, but nothing has been
 renamed.
 

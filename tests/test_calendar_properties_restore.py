@@ -13,6 +13,8 @@ from caldav.elements import ical
 
 from caldav_server_tester.checks import CheckCalendarProperties
 
+from .fake_proppatch import removing
+
 
 def _make_checker(stored: dict) -> tuple[Mock, dict, list]:
     """A calendar whose property store starts at `stored`; returns the write log."""
@@ -29,6 +31,7 @@ def _make_checker(stored: dict) -> tuple[Mock, dict, list]:
     cal = Mock()
     cal.set_properties.side_effect = set_properties
     cal.get_properties.side_effect = get_properties
+    cal.client.proppatch.side_effect = removing(stored)
 
     checker = Mock()
     checker._features_checked = FeatureSet()
@@ -89,3 +92,62 @@ class TestPropertiesAreRestored:
 
         CheckCalendarProperties(checker)._run_check()
         assert stored[ical.CalendarColor.tag] == original[ical.CalendarColor.tag]
+
+
+class TestWhatCannotBePutBackIsNotTouched:
+    """--caldav-calendar may name the user's own calendar: a property it had
+    goes back as it was, and one it lacked is removed again - not left
+    behind as an empty value, which some clients read as a colour."""
+
+    @staticmethod
+    def _removing(checker, stored) -> list:
+        removed: list = []
+        checker.calendar.client.proppatch.side_effect = removing(stored, removed)
+        return removed
+
+    def test_an_absent_property_is_removed_again(self) -> None:
+        checker, stored, writes = _make_checker({})
+        removed = self._removing(checker, stored)
+        CheckCalendarProperties(checker)._run_check()
+        assert ical.CalendarColor.tag not in stored and ical.CalendarOrder.tag not in stored
+        assert set(removed) == {ical.CalendarColor.tag, ical.CalendarOrder.tag}
+        assert not [w for w in writes if w[1] == ""]
+
+    def test_a_value_that_cannot_be_read_is_not_overwritten(self) -> None:
+        from caldav.lib.error import DAVError
+
+        checker, stored, writes = _make_checker({ical.CalendarColor.tag: "#123456FF", ical.CalendarOrder.tag: "7"})
+        checker.calendar.get_properties.side_effect = DAVError("500 Internal Server Error")
+        CheckCalendarProperties(checker)._run_check()
+        assert writes == []
+        assert checker._features_checked.is_supported("calendar-color", str) == "unknown"
+
+
+def test_a_stale_read_after_a_restore_is_not_taken_for_the_original() -> None:
+    """calendar-color and calendar-color.name probe the same property.  On a
+    server applying a PROPPATCH late, the second probe used to read the first
+    one's probe value as the original - and put that back."""
+    original = "#123456FF"
+    checker, stored, writes = _make_checker({ical.CalendarColor.tag: original, ical.CalendarOrder.tag: "7"})
+    get_properties = checker.calendar.get_properties.side_effect
+    stale = {"pending": False}
+
+    def set_properties(elements):
+        for el in elements:
+            if el.tag == ical.CalendarColor.tag and el.value == original:
+                ## the restore lands, but the next read still has the old value
+                stale["pending"] = True
+            stored[el.tag] = el.value
+            writes.append((el.tag, el.value))
+
+    def lagging(elements):
+        answer = get_properties(elements)
+        if stale["pending"] and ical.CalendarColor.tag in answer:
+            stale["pending"] = False
+            return {**answer, ical.CalendarColor.tag: "#00FF00FF"}
+        return answer
+
+    checker.calendar.set_properties.side_effect = set_properties
+    checker.calendar.get_properties.side_effect = lagging
+    CheckCalendarProperties(checker)._run_check()
+    assert stored[ical.CalendarColor.tag] == original
