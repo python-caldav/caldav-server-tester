@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import inspect
 import logging
 import math
@@ -37,6 +38,7 @@ from caldav.lib.http_sync import CaseInsensitiveDict
 from caldav.lib.namespace import ns
 from caldav.lib.python_utilities import to_local
 from caldav.search import CalDAVSearcher
+from lxml import etree
 
 from .checks_base import Check, asynchronous_delay, is_worse, wait_for_search_index
 
@@ -11378,3 +11380,1110 @@ class CheckTodoTimeRangeStrict(Check):
                     temp_todo.delete()
                 except Exception:
                     pass
+
+
+## RFC 3744 (WebDAV ACL)
+
+DAV_READ = "{DAV:}read"
+DAV_WRITE = "{DAV:}write"
+DAV_ALL = "{DAV:}all"
+READ_FREE_BUSY = "{urn:ietf:params:xml:ns:caldav}read-free-busy"
+## Privileges under DAV:read and DAV:write (sections 3.1 to 3.12, RFC 4791
+## section 6.1.1) that are not the right to read or change the objects
+_NOT_READING = frozenset({"{DAV:}read-acl", "{DAV:}read-current-user-privilege-set", READ_FREE_BUSY})
+_NOT_WRITING = frozenset({"{DAV:}write-acl", "{DAV:}write-properties", "{DAV:}unlock", "{DAV:}unbind"})
+## Privileges that each are the right to change what a calendar holds
+_WRITING = frozenset({DAV_WRITE, "{DAV:}write-content", "{DAV:}bind"})
+
+
+class _PrivilegeTree:
+    """A DAV:supported-privilege-set (RFC 3744 section 5.3): which
+    privileges an aggregate contains, and which are abstract.  Read
+    leniently: a supported-privilege without a privilege is skipped, an
+    empty or missing set gives an empty tree."""
+
+    def __init__(self, element=None):
+        self.children: dict[str, list[str]] = {}
+        self.abstract: set[str] = set()
+        if element is not None:
+            for node in element.findall("{DAV:}supported-privilege"):
+                self._add(node)
+
+    def _add(self, node):
+        privilege = node.find("{DAV:}privilege")
+        tags = [child.tag for child in privilege if isinstance(child.tag, str)] if privilege is not None else []
+        kids = [self._add(child) for child in node.findall("{DAV:}supported-privilege")]
+        if not tags:
+            return None
+        tag = tags[0]
+        self.children.setdefault(tag, []).extend(kid for kid in kids if kid)
+        if node.find("{DAV:}abstract") is not None:
+            self.abstract.add(tag)
+        return tag
+
+    def __bool__(self):
+        return bool(self.children)
+
+    def __contains__(self, tag):
+        return tag in self.children
+
+    def descendants(self, tag) -> set[str]:
+        """``tag`` and every privilege an aggregate ``tag`` contains"""
+        found, todo = set(), [tag]
+        while todo:
+            current = todo.pop()
+            if current not in found:
+                found.add(current)
+                todo.extend(self.children.get(current, ()))
+        return found
+
+    def settable(self, tag, _seen=None) -> list[str]:
+        """The privileges to name in a grant of ``tag``: itself, or where it
+        is abstract (section 5.3: no ACE may name it) the privileges under it
+        that are not.  A privilege listed under itself is not followed."""
+        if tag not in self.abstract:
+            return [tag]
+        seen = (_seen or set()) | {tag}
+        found = []
+        for child in self.children.get(tag, ()):
+            if child not in seen:
+                found += [p for p in self.settable(child, seen) if p not in found]
+        return found
+
+    def is_standard(self) -> bool:
+        """Whether it names a privilege of RFC 3744 at all: one of only
+        private privileges says nothing about read and write"""
+        return any(tag.startswith("{DAV:}") for tag in self.children)
+
+    def held(self, privileges) -> set[str]:
+        """Every privilege that ``privileges`` hold, aggregates expanded"""
+        found = set()
+        for tag in privileges:
+            found |= self.descendants(tag)
+        if DAV_ALL in privileges:
+            found |= {DAV_READ, DAV_WRITE}
+        return found
+
+    def holds(self, privileges, tag, not_it) -> bool:
+        """Whether ``privileges`` give ``tag``: itself, an aggregate holding
+        it, or where ``tag`` is abstract, a privilege under it other than
+        ``not_it``"""
+        held = self.held(privileges)
+        if tag in held:
+            return True
+        return tag in self.abstract and bool(held & (self.descendants(tag) - {tag} - not_it))
+
+
+class _Ace(NamedTuple):
+    """An access control entry of a DAV:acl (RFC 3744 section 5.5), read
+    leniently: a grant without privileges (DAViCal) is an empty grant, an
+    entry without a principal has the principal ''."""
+
+    element: object
+    principal: str  ## an href's text, or the tag of a pseudo-principal or property
+    grant: frozenset
+    protected: bool
+    inherited: bool
+
+
+def _parse_acl(element) -> list[_Ace]:
+    entries = []
+    for ace in element.findall("{DAV:}ace"):
+        principal = ace.find("{DAV:}principal")
+        if principal is None:
+            invert = ace.find("{DAV:}invert")
+            principal = invert.find("{DAV:}principal") if invert is not None else None
+        who = ""
+        named = [child for child in principal if isinstance(child.tag, str)] if principal is not None else []
+        if named:
+            first = named[0]
+            if first.tag == "{DAV:}href":
+                who = (first.text or "").strip()
+            elif first.tag == "{DAV:}property" and len(first):
+                who = first[0].tag
+            else:
+                who = first.tag
+        grant = ace.find("{DAV:}grant")
+        privileges = frozenset(_privilege_tags(grant)) if grant is not None else frozenset()
+        entries.append(
+            _Ace(
+                ace,
+                who,
+                privileges,
+                ace.find("{DAV:}protected") is not None,
+                ace.find("{DAV:}inherited") is not None,
+            )
+        )
+    return entries
+
+
+def _privilege_tags(element) -> list[str]:
+    """The privileges in the DAV:privilege elements under ``element``,
+    comments skipped"""
+    return [child.tag for p in element.findall("{DAV:}privilege") for child in p if isinstance(child.tag, str)]
+
+
+def _href_path(href) -> str:
+    return unquote(urlsplit(str(href)).path).rstrip("/")
+
+
+def _text(raw) -> str:
+    """A response body as text"""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", "replace")
+    return raw if isinstance(raw, str) else ""
+
+
+def _unfold(raw) -> str:
+    """A response body as text, iCalendar lines unfolded (RFC 5545 section 3.1)"""
+    return re.sub(r"(?:\r|&#13;|&#x[dD];)?\n[ \t]", "", _text(raw))
+
+
+def _local_names(tags) -> str:
+    return ", ".join(etree.QName(tag).localname for tag in tags) or "none"
+
+
+## Preconditions of an ACL request (RFC 3744 section 8.1.1) that are about
+## the request the tool built, not about whether the server lets a client
+## grant access
+_REQUEST_PRECONDITIONS = frozenset(
+    f"{{DAV:}}{name}"
+    for name in (
+        "no-ace-conflict",
+        "no-protected-ace-conflict",
+        "no-inherited-ace-conflict",
+        "deny-before-grant",
+        "grant-only",
+        "no-invert",
+        "no-abstract",
+        "not-supported-privilege",
+        "missing-required-principal",
+        "recognized-principal",
+    )
+)
+
+
+class _AclOutcome(NamedTuple):
+    """What an ACL request got: ``kind`` is accepted, refused (a 4xx) or
+    failed (a server error); ``why`` says what came back, ``status`` and
+    ``preconditions`` are those of the last request sent"""
+
+    kind: str
+    why: str
+    status: object = None
+    preconditions: tuple = ()
+
+
+class CheckAcl(Check):
+    """
+    Checks RFC 3744 (WebDAV ACL) on a calendar the tool makes for it.
+
+    Reading: the DAV:current-user-privilege-set (is it there, and does the
+    owner hold read and write on a calendar of their own), DAV:acl,
+    DAV:owner, DAV:supported-privilege-set and DAV:acl-restrictions, each
+    asked for alone, so one the server chokes on costs no other.  Where no
+    calendar can be made, they are read on the test calendar, which the
+    tool has written to, so its user holds read and write there too.
+    Nothing else is done to that calendar.
+
+    Writing, only with a second account and on the tool's own calendar: an
+    ACL request adds an entry granting the second account's principal-URL
+    (section 4.2) read access, DAV:read or the privileges under it where it
+    is abstract (SOGo), keeping the entries that are neither protected nor
+    inherited (section 8.1).  Then whether the second account can GET an
+    event in it, which it could not before, with its data.  Then the same
+    with CALDAV:read-free-busy alone, which gives the busy time of a
+    free-busy-query and nothing of the events (RFC 4791 section 6.1.1): the
+    event carries a marker value in SUMMARY, DESCRIPTION, LOCATION, an
+    ATTENDEE and a VALARM's DESCRIPTION, and the second account must find
+    none of them in a GET, a calendar-multiget or a calendar-query, nor find
+    the event with a calendar-query text-match on a marker value where one
+    character off finds nothing.  A placeholder in place of the event (a
+    "Busy" SUMMARY) is no leak.  After each grant that was not
+    refused, the ACL is put back, and checked, given the same time to take
+    effect as the grant: the entry is gone from DAV:acl, and the second
+    account is shut out again.  Where it is not, or the check gets no
+    answer, the calendar is deleted, and where that fails too, an error
+    says the calendar is left shared.  The calendar is deleted at the end
+    in any case.  The ACL method is only ever sent to the tool's own
+    calendar.
+    """
+
+    depends_on = {PrepareCalendar, CheckMakeDeleteCalendar, CheckFreeBusyQuery}
+    CUPS = "acl.current-user-privilege-set"
+    ACL = "acl.read"
+    OWNER = "acl.owner"
+    SUPPORTED = "acl.supported-privilege-set"
+    RESTRICTIONS = "acl.acl-restrictions"
+    WRITE = "acl.write"
+    EFFECTIVE = "acl.write.effective"
+    FREE_BUSY = "acl.write.read-free-busy"
+    features_to_be_checked = {CUPS, ACL, OWNER, SUPPORTED, RESTRICTIONS, WRITE, EFFECTIVE, FREE_BUSY}
+    CALENDAR_ID = "csc_acl_probe"
+    UID = "csc_acl_probe_event"
+    PROPERTIES = ("current-user-privilege-set", "acl", "owner", "supported-privilege-set", "acl-restrictions")
+    RESTRICTION_NAMES = ("grant-only", "no-invert", "deny-before-grant", "required-principal")
+    ## Seconds to wait, one after the other, for a grant to take effect
+    EFFECT_WAITS = (1, 2)
+    ## A value in each field of the event that read-free-busy must not show
+    MARKERS = {
+        "SUMMARY": "CscAclSummary7f3",
+        "DESCRIPTION": "CscAclDescription9a1",
+        "LOCATION": "CscAclLocation2b8",
+        "ATTENDEE": "csc-acl-attendee-4c6",
+        "VALARM DESCRIPTION": "CscAclAlarm5d0",
+    }
+    ## The fields a calendar-query text-match is tried on
+    TEXT_MATCHED = ("SUMMARY", "DESCRIPTION", "LOCATION", "ATTENDEE")
+
+    def _run_check(self):
+        cal, own = self._calendar()
+        if cal is None:
+            for feature in (self.CUPS, self.ACL, self.OWNER, self.SUPPORTED, self.RESTRICTIONS, self.WRITE):
+                self.set_feature(feature, self._unknown("there is no calendar to ask"))
+            return
+        self._cal = cal
+        self._own_url = cal.url if own else None
+        self._granted = self._deleted = self._acl_empty = False
+        try:
+            event = self._store_event(cal) if own else None
+            found = self._read_properties(cal)
+            if not own:
+                why = "the tool could not make a calendar of its own, whose ACL it may change"
+            elif not self.checker.extra_principals:
+                why = "no second account is configured"
+            elif event is None:
+                why = "the probe event could not be stored"
+            elif found["acl"] is None:
+                why = "DAV:acl cannot be read, so the ACL could not be put back"
+            else:
+                why = None
+            if why:
+                self.set_feature(self.WRITE, self._unknown(why))
+            else:
+                self._write_probes(cal, event, found)
+        finally:
+            if own and not self._deleted:
+                try:
+                    cal.delete()
+                except Exception as exc:
+                    if self._granted:
+                        logging.error(
+                            "%s: the calendar %s (%s) could not be deleted after the ACL probe (%s); its ACL was "
+                            "put back and checked, but remove it by hand",
+                            self.WRITE,
+                            self.CALENDAR_ID,
+                            cal.url,
+                            exc,
+                        )
+
+    @staticmethod
+    def _unknown(why):
+        return {"support": "unknown", "behaviour": f"cannot test, {why}"}
+
+    def _calendar(self):
+        """A calendar of the tool's own, and True; the test calendar, and
+        False, where none can be made"""
+        if self.takes_effect("create-calendar"):
+            try:
+                return self.second_calendar(self.CALENDAR_ID), True
+            except (DAVError, AuthorizationError) as exc:
+                require_answer(exc)
+        return getattr(self.checker, "calendar", None), False
+
+    def _ical(self, attendee=True):
+        marker = self.MARKERS
+        lines = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//python-caldav//caldav-server-tester//EN",
+            "BEGIN:VEVENT",
+            f"UID:{self.UID}",
+            f"DTSTAMP:{datetime.now(tz=utc):%Y%m%dT%H%M%SZ}",
+            f"DTSTART:{self._start:%Y%m%dT%H%M%SZ}",
+            f"DTEND:{self._start + timedelta(hours=1):%Y%m%dT%H%M%SZ}",
+            f"SUMMARY:{marker['SUMMARY']}",
+            f"DESCRIPTION:{marker['DESCRIPTION']}",
+            f"LOCATION:{marker['LOCATION']}",
+        ]
+        if attendee:
+            lines.append(f"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:{marker['ATTENDEE']}@example.invalid")
+        lines += [
+            "BEGIN:VALARM",
+            "ACTION:DISPLAY",
+            f"DESCRIPTION:{marker['VALARM DESCRIPTION']}",
+            "TRIGGER:-PT15M",
+            "END:VALARM",
+            "END:VEVENT",
+            "END:VCALENDAR",
+            "",
+        ]
+        return "\r\n".join(lines)
+
+    def _store_event(self, cal):
+        """The probe event, with a marker in each private field.  Where it is
+        refused with an ATTENDEE (a server scheduling it), it is stored
+        without one."""
+        self._start = datetime.now(tz=utc).replace(minute=0, second=0, microsecond=0) + timedelta(days=1)
+        for attendee in (True, False):
+            try:
+                return cal.add_event(self._ical(attendee))
+            except (DAVError, AuthorizationError) as exc:
+                require_answer(exc)
+        return None
+
+    ## Reading
+
+    def _propfind(self, client, url, name):
+        """``(element, None)`` for a property answered with 200; ``(None,
+        what)`` for one that is missing or refused, ``what`` saying which:
+        'missing', or the status it was refused with.  Raises where the
+        server did not answer."""
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            f'<D:propfind xmlns:D="DAV:"><D:prop><D:{name}/></D:prop></D:propfind>'
+        )
+        headers = {"Depth": "0", "Content-Type": 'application/xml; charset="utf-8"'}
+        try:
+            response = client.request(str(url), "PROPFIND", body, headers)
+        except (DAVError, OSError) as exc:
+            require_answer(exc)
+            return None, refusal_status(exc)
+        status = require_answered_status(response.status, f"a PROPFIND for DAV:{name}")
+        if status != 207 or response.tree is None:
+            return None, status
+        tag = f"{{DAV:}}{name}"
+        for propstat in response.tree.iter("{DAV:}propstat"):
+            found = propstat.find(f"{{DAV:}}prop/{tag}")
+            if found is None:
+                continue
+            state = propstat.find("{DAV:}status")
+            if state is not None and " 200" in f" {state.text}":
+                return found, None
+            return None, "missing"
+        return None, "missing"
+
+    def _read_properties(self, cal):
+        """Ask for each property, and grade them; the elements answered"""
+        found, why = {}, {}
+        for name in self.PROPERTIES:
+            found[name], why[name] = self._propfind(self.client, cal.url, name)
+        tree = _PrivilegeTree(found["supported-privilege-set"])
+        self._tree = tree
+        for feature, name, grade in (
+            (self.CUPS, "current-user-privilege-set", lambda e: self._grade_cups(e, tree)),
+            (self.ACL, "acl", self._grade_acl_read),
+            (self.OWNER, "owner", self._grade_owner),
+            (self.SUPPORTED, "supported-privilege-set", lambda e: self._grade_tree(e, tree)),
+            (self.RESTRICTIONS, "acl-restrictions", self._grade_restrictions),
+        ):
+            if found[name] is not None:
+                self.set_feature(feature, grade(found[name]))
+            elif why[name] == "missing":
+                self.set_feature(feature, {"support": "unsupported", "behaviour": f"DAV:{name} is missing"})
+            else:
+                self.set_feature(
+                    feature,
+                    {"support": "ungraceful", "behaviour": f"a PROPFIND for DAV:{name} is refused with {why[name]}"},
+                )
+        return {"acl": found["acl"], "tree": tree}
+
+    @staticmethod
+    def _grade_cups(element, tree):
+        held = set(_privilege_tags(element))
+        reads = tree.holds(held, DAV_READ, _NOT_READING)
+        writes = any(tree.holds(held, tag, _NOT_WRITING) for tag in _WRITING)
+        if reads and writes:
+            return {"support": "full"}
+        lacking = " and ".join(name for name, has in (("read", reads), ("write", writes)) if not has)
+        if not tree.is_standard() and any(not tag.startswith("{DAV:}") for tag in held):
+            return {
+                "support": "unknown",
+                "behaviour": f"cannot test, the privileges are the server's own ({_local_names(sorted(held))}), "
+                "with no supported-privilege-set to say what they contain",
+            }
+        return {
+            "support": "broken",
+            "behaviour": f"the owner of a calendar it can read and write holds no {lacking} "
+            f"by its current-user-privilege-set ({_local_names(sorted(held))})",
+        }
+
+    def _grade_acl_read(self, element):
+        verdict = self._grade_acl(element)
+        self._acl_empty = verdict["support"] == "unknown"
+        return verdict
+
+    @staticmethod
+    def _grade_acl(element):
+        entries = _parse_acl(element)
+        if not entries:
+            ## Stalwart: the owner's own privileges are in no entry.  Legal,
+            ## but a stub answering <acl/> looks the same: full only once a
+            ## grant shows up in it (_write_probes)
+            return {
+                "support": "unknown",
+                "behaviour": "cannot test, DAV:acl is empty: the owner's own privileges are in no entry, and no "
+                "grant was seen to show up in it",
+            }
+        odd = [e.principal for e in entries if "{" in e.principal and not e.principal.startswith("{")]
+        counts = (
+            f"{len(entries)} {'entry' if len(entries) == 1 else 'entries'}, {sum(e.protected for e in entries)} protected, "
+            f"{sum(e.inherited for e in entries)} inherited"
+        )
+        if odd:
+            return {
+                "support": "quirk",
+                "behaviour": f"an entry names its principal as an href to a property, not a principal: "
+                f"{', '.join(sorted(set(odd)))} ({counts})",
+            }
+        return {"support": "full", "behaviour": counts}
+
+    def _grade_owner(self, element):
+        href = element.find("{DAV:}href")
+        if href is None or not (href.text or "").strip():
+            return {"support": "unsupported", "behaviour": "DAV:owner is empty"}
+        own = getattr(self.checker.principal, "url", None)
+        if own is not None and _href_path(href.text) != _href_path(own):
+            return {
+                "support": "full",
+                "behaviour": f"DAV:owner names {href.text.strip()}, not the current-user-principal {own}",
+            }
+        return {"support": "full"}
+
+    @staticmethod
+    def _grade_tree(element, tree):
+        if not tree:
+            return {"support": "unsupported", "behaviour": "DAV:supported-privilege-set is empty"}
+        abstract = sorted(tree.abstract & {DAV_ALL, DAV_READ, DAV_WRITE, "{DAV:}read-acl", "{DAV:}write-acl"})
+        if abstract:
+            return {"support": "full", "behaviour": f"abstract: {_local_names(abstract)}"}
+        return {"support": "full"}
+
+    def _grade_restrictions(self, element):
+        values = [name for name in self.RESTRICTION_NAMES if element.find(f"{{DAV:}}{name}") is not None]
+        return {"support": "full", "values": values}
+
+    ## Writing
+
+    def _principal_url(self, principal):
+        """The href an entry has to name the principal by (section 4.2);
+        None where its DAV:principal-URL cannot be read"""
+        try:
+            found, _ = self._propfind(principal.client, principal.url, "principal-URL")
+        except (DAVError, OSError):
+            found = None
+        href = found.find("{DAV:}href") if found is not None else None
+        if href is not None and (href.text or "").strip():
+            return href.text.strip()
+        return None
+
+    @staticmethod
+    def _fetch(client, method, url, body="", headers=None, success=(200,)):
+        """``(True, response)`` where the request is answered with a status
+        in ``success``; ``(False, None)`` where it is refused or nothing is
+        found; ``(None, None)`` where there is no answer, or another"""
+        try:
+            response = client.request(url, method, body, headers or {})
+        except (DAVError, OSError) as exc:
+            if unanswered(exc):
+                return None, None
+            return (False if isinstance(exc, (AuthorizationError, NotFoundError)) else None), None
+        if response.status in success:
+            return True, response
+        if response.status in (401, 403, 404):
+            return False, None
+        return None, None
+
+    def _access(self, client, method, url, body="", headers=None, sign=""):
+        """True where the request is answered with 200 and ``sign`` in the
+        body, False where it is refused or nothing is found; None where
+        there is no answer, or another"""
+        ok, response = self._fetch(client, method, url, body, headers)
+        if ok:
+            return sign in _text(response.raw)
+        return ok
+
+    def _reads(self, client, url):
+        return self._access(client, "GET", url, sign=self.UID)
+
+    def _visible(self, text):
+        """The fields whose marker is in ``text``, an answer's body"""
+        text = _unfold(text).lower()
+        return [field for field, marker in self.MARKERS.items() if marker.lower() in text]
+
+    def _shown(self, client, method, url, body="", headers=None):
+        """What an answer shows of the event: the fields whose marker it
+        has, an empty list for the event without them (a placeholder);
+        False where it is refused or shows nothing; None where there is no
+        answer, or another"""
+        ok, response = self._fetch(client, method, url, body, headers, success=(200, 207))
+        if not ok:
+            return ok
+        fields = self._visible(response.raw)
+        ## Not the bare UID: an href holds it too (Stalwart)
+        if fields or f"UID:{self.UID}" in _unfold(response.raw):
+            return fields
+        return False
+
+    def _report(self, client, url, body):
+        headers = {"Depth": "1", "Content-Type": 'application/xml; charset="utf-8"'}
+        return client, "REPORT", str(url), '<?xml version="1.0" encoding="utf-8"?>' + body, headers
+
+    def _query(self, inner, props):
+        return (
+            f'<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop>{props}</D:prop>'
+            f'<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">{inner}'
+            "</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"
+        )
+
+    def _finds(self, client, cal_url, event_url, field, value):
+        """Whether a calendar-query text-match on ``field`` finds the event;
+        None where there is no answer"""
+        inner = f'<C:prop-filter name="{field}"><C:text-match>{xml_escape(value)}</C:text-match></C:prop-filter>'
+        ok, response = self._fetch(*self._report(client, cal_url, self._query(inner, "<D:getetag/>")), success=(207,))
+        if not ok:
+            return ok
+        tree = response.tree
+        if tree is None:
+            try:
+                tree = etree.fromstring(_text(response.raw).encode())
+            except etree.XMLSyntaxError:
+                return None
+        name = _href_path(event_url).rsplit("/", 1)[-1]
+        for found in tree.iter("{DAV:}response"):
+            href = found.find("{DAV:}href")
+            status = found.find("{DAV:}status")
+            if status is not None and " 200" not in f" {status.text}":
+                continue
+            if href is not None and _href_path(href.text or "").rsplit("/", 1)[-1] == name:
+                return True
+        return False
+
+    def _exposure(self, client, cal_url, event_url):
+        """What the second account sees of the event: ``channels`` maps a
+        request to what it shows (see ``_shown``), ``oracle`` lists the
+        fields a text-match on the marker finds the event by, where one
+        character off does not"""
+        start = self._start - timedelta(hours=1)
+        end = self._start + timedelta(hours=2)
+        time_range = f'<C:time-range start="{start:%Y%m%dT%H%M%SZ}" end="{end:%Y%m%dT%H%M%SZ}"/>'
+        multiget = (
+            '<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+            f"<D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>{xml_escape(urlsplit(event_url).path)}</D:href>"
+            "</C:calendar-multiget>"
+        )
+        channels = {
+            "GET": self._shown(client, "GET", event_url),
+            "calendar-multiget": self._shown(*self._report(client, cal_url, multiget)),
+            "calendar-query": self._shown(
+                *self._report(client, cal_url, self._query(time_range, "<D:getetag/><C:calendar-data/>"))
+            ),
+        }
+        oracle, unanswered = [], []
+        for field in self.TEXT_MATCHED:
+            marker = self.MARKERS[field]
+            hit = self._finds(client, cal_url, event_url, field, marker)
+            near = self._finds(client, cal_url, event_url, field, marker[:-1] + "x") if hit else False
+            if hit is None or near is None:
+                unanswered.append(f"a text-match on {field}")
+            elif hit and near is False:
+                oracle.append(field)
+        return {"channels": channels, "oracle": oracle, "unanswered": unanswered}
+
+    @staticmethod
+    def _leaked(exposure):
+        """What ``exposure`` leaks, said in words; '' for nothing"""
+        by_fields = {}
+        for channel, fields in exposure["channels"].items():
+            if isinstance(fields, list) and fields:
+                by_fields.setdefault(tuple(fields), []).append(channel)
+        said = [f"{', '.join(fields)} through {' and '.join(channels)}" for fields, channels in by_fields.items()]
+        if exposure["oracle"]:
+            said.append(
+                f"a calendar-query text-match on {', '.join(exposure['oracle'])} finds the event by the real "
+                "value and not by one a character off, so it can be guessed"
+            )
+        return "; ".join(said)
+
+    def _free_busy(self, client, url):
+        """True where a free-busy-query gives a busy period over the event;
+        False where it is refused or gives none; None where there is no
+        answer, or another"""
+        start = self._start - timedelta(hours=1)
+        end = self._start + timedelta(hours=2)
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<C:free-busy-query xmlns:C="urn:ietf:params:xml:ns:caldav">'
+            f'<C:time-range start="{start:%Y%m%dT%H%M%SZ}" end="{end:%Y%m%dT%H%M%SZ}"/>'
+            "</C:free-busy-query>"
+        )
+        headers = {"Depth": "1", "Content-Type": 'application/xml; charset="utf-8"'}
+        ok, response = self._fetch(client, "REPORT", str(url), body, headers)
+        if not ok:
+            return ok
+        return self._busy_over_event(response.raw)
+
+    def _busy_over_event(self, raw) -> bool:
+        """Whether a FREEBUSY period in ``raw`` overlaps the probe event"""
+        start, end = self._start, self._start + timedelta(hours=1)
+        for line in _unfold(raw).splitlines():
+            if not re.match(r"FREEBUSY[;:]", line):
+                continue
+            for value in line.split(":", 1)[1].split(","):
+                try:
+                    begin, until = icalendar.vPeriod.from_ical(value.strip())
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(begin, datetime):
+                    continue
+                begin = begin if begin.tzinfo else begin.replace(tzinfo=utc)
+                if isinstance(until, timedelta):
+                    until = begin + until
+                elif not isinstance(until, datetime):
+                    continue
+                until = until if until.tzinfo else until.replace(tzinfo=utc)
+                if begin < end and until > start:
+                    return True
+        return False
+
+    def _poll(self, probe):
+        """``probe()``, asked again after each of EFFECT_WAITS until it is True"""
+        result = probe()
+        for wait in self.EFFECT_WAITS:
+            if result:
+                break
+            time.sleep(wait)
+            result = probe()
+        return result
+
+    def _names(self, entry, hrefs) -> bool:
+        return bool(entry.principal) and _href_path(entry.principal) in hrefs
+
+    @staticmethod
+    def _grant_entry(href, privileges):
+        ace = etree.Element("{DAV:}ace")
+        etree.SubElement(etree.SubElement(ace, "{DAV:}principal"), "{DAV:}href").text = href
+        grant = etree.SubElement(ace, "{DAV:}grant")
+        for privilege in privileges:
+            etree.SubElement(etree.SubElement(grant, "{DAV:}privilege"), privilege)
+        return ace
+
+    @staticmethod
+    def _preconditions(source):
+        tree = getattr(source, "tree", None)
+        if tree is not None and getattr(tree, "tag", None) == "{DAV:}error":
+            return [child.tag for child in tree if isinstance(child.tag, str)]
+        found = getattr(source, "preconditions", None)
+        if isinstance(found, (list, tuple)) and found:
+            return list(found)
+        for body in (getattr(source, "body", None), getattr(source, "raw", None)):
+            if isinstance(body, (str, bytes)) and body:
+                return parse_preconditions(body)
+        return []
+
+    def _send_acl(self, url, entries) -> _AclOutcome:
+        """One ACL request with ``entries``, to the tool's own calendar only.
+        Raises where it got no answer."""
+        if self._own_url is None or _href_path(url) != _href_path(self._own_url):
+            raise RuntimeError(f"{self.WRITE}: an ACL request to {url}, which is not the tool's own calendar")
+        root = etree.Element("{DAV:}acl", nsmap={"D": "DAV:"})
+        for entry in entries:
+            root.append(copy.deepcopy(entry))
+        body = etree.tostring(root, xml_declaration=True, encoding="utf-8").decode()
+        headers = {"Content-Type": 'application/xml; charset="utf-8"'}
+        try:
+            response = self.client.request(str(url), "ACL", body, headers)
+        except (DAVError, OSError) as exc:
+            require_answer(exc)
+            status, source = refusal_status(exc), exc
+        else:
+            status = require_answered_status(response.status, "an ACL request")
+            source = response
+            if 200 <= status < 300:
+                return _AclOutcome("accepted", str(status), status)
+        ## sabre/dav adds its version, exception class and message to DAV:error
+        preconditions = [p for p in self._preconditions(source) if not p.startswith("{http://sabredav.org/ns}")]
+        why = f"{status}" + (f" ({_local_names(preconditions)})" if preconditions else "")
+        kind = "refused" if isinstance(status, int) and 400 <= status < 500 or status == "401/403" else "failed"
+        return _AclOutcome(kind, why, status, tuple(preconditions))
+
+    def _grant(self, state, href, privileges) -> _AclOutcome:
+        """Add an entry granting ``privileges`` to ``href``.  Where it is
+        refused for a conflict with the protected entries, as sabre/dav does
+        where they are left out, it is asked again with them in."""
+        entry = self._grant_entry(href, privileges)
+        self._granted = True
+        outcome = self._send_acl(state["url"], state["entries"] + [entry])
+        if (
+            outcome.kind == "refused"
+            and "ace-conflict" in outcome.why
+            and state["protected"]
+            and not state["with_protected"]
+        ):
+            again = self._send_acl(state["url"], state["protected"] + state["entries"] + [entry])
+            if again.kind == "accepted":
+                state["with_protected"] = True
+                state["entries"] = state["protected"] + state["entries"]
+                return again
+            return again._replace(why=f"{outcome.why} without the protected entries, {again.why} with them")
+        return outcome
+
+    @staticmethod
+    def _refusal(outcome, granted):
+        """The verdict on a grant of ``granted`` that was not accepted.  405
+        and 501 say the method is not there; a 400, or a precondition about
+        the request the tool built (section 8.1.1), may be the tool's fault,
+        and says nothing either way."""
+        named = [p for p in outcome.preconditions if p in _REQUEST_PRECONDITIONS]
+        verb = "is refused" if outcome.kind == "refused" else "fails"
+        said = f"an ACL request granting {granted} {verb} with {outcome.why}"
+        if outcome.status in (405, 501):
+            return {"support": "unsupported", "behaviour": said}
+        if outcome.status == 400 or named:
+            about = f"the precondition {_local_names(named)}" if named else "a 400"
+            return {
+                "support": "unknown",
+                "behaviour": f"cannot test, {said}: {about} may be about the request the tool built, and does not "
+                "say whether the server lets a client grant access",
+            }
+        if outcome.kind == "refused":
+            return {"support": "unsupported", "behaviour": said}
+        return {"support": "ungraceful", "behaviour": said}
+
+    def _clean(self, state, hrefs, probes, before):
+        """True where no entry names the second account and it is shut out
+        as before; False where an entry or an access says otherwise; None
+        where that cannot be told, for want of an answer"""
+        try:
+            found, _ = self._propfind(self.client, state["url"], "acl")
+        except (DAVError, OSError):
+            found = None
+        ## An entry with an empty grant grants nothing (DAViCal keeps one)
+        if found is not None and any(self._names(e, hrefs) and e.grant for e in _parse_acl(found)):
+            return False
+        checked = [probe() for name, probe in probes.items() if before.get(name) is False]
+        if any(checked):
+            return False
+        if found is None or any(result is None for result in checked):
+            return None
+        return True
+
+    def _put_back(self, state, hrefs, probes, before, outcome):
+        """Take the grant away, and check it: True, False or None as ``_clean``"""
+        if outcome is not None and outcome.kind == "refused" and self._clean(state, hrefs, probes, before):
+            return True
+        ## Section 8.1: an ACL request without the entry takes it away.  Where
+        ## that answers success and the entry stays (DAViCal), it is sent with
+        ## an empty grant: <grant/> breaks the DTD of section 5.5 on purpose,
+        ## as DAViCal writes such entries itself.
+        href = state["href"]
+        clean = kept = None
+        for empty_grant in (False, True):
+            entries = state["entries"] + ([self._grant_entry(href, [])] if empty_grant else [])
+            try:
+                self._send_acl(state["url"], entries)
+            except (DAVError, OSError) as exc:
+                logging.error("%s: putting the ACL of %s back failed: %s", self.WRITE, state["url"], exc)
+            clean = self._poll(lambda: self._clean(state, hrefs, probes, before))
+            if clean:
+                state["empty_grant"] = state["empty_grant"] or bool(empty_grant and kept)
+                return True
+            ## The empty grant is a quirk only where DAV:acl still shows the
+            ## entry; elsewhere it is still sent, for safety
+            kept = self._in_acl(state["url"], hrefs)
+        return clean
+
+    def _restore(self, state, hrefs, probes, before, outcome=None):
+        """Put the ACL back after a grant, and check it: True where it is
+        back, False where the second account keeps its access, None where
+        that could not be told.  Where it is not True, the calendar is
+        deleted, or an error says it is left shared."""
+        try:
+            restored = self._put_back(state, hrefs, probes, before, outcome)
+        except Exception as exc:
+            logging.error(
+                "%s: putting back the ACL of %s (%s) failed with %r; deleting the calendar",
+                self.WRITE,
+                self.CALENDAR_ID,
+                state["url"],
+                exc,
+            )
+            self._delete_shared(state, hrefs)
+            raise
+        if restored:
+            return True
+        if restored is None:
+            logging.error(
+                "%s: whether the ACL of %s is back could not be checked (no answer); deleting the calendar",
+                self.WRITE,
+                state["url"],
+            )
+        else:
+            logging.error(
+                "%s: could not put back the ACL of %s: the second account %s keeps its access; deleting the calendar",
+                self.WRITE,
+                state["url"],
+                sorted(hrefs),
+            )
+        self._delete_shared(state, hrefs)
+        return restored
+
+    def _delete_shared(self, state, hrefs):
+        """Delete the calendar, which may be left shared"""
+        try:
+            self._cal.delete()
+            self._deleted = True
+        except Exception as exc:
+            logging.error(
+                "%s: THE CALENDAR %s (%s) MAY BE LEFT SHARED WITH %s: it could not be deleted either (%s). "
+                "Remove the entry, or the calendar, by hand.",
+                self.WRITE,
+                self.CALENDAR_ID,
+                state["url"],
+                sorted(hrefs),
+                exc,
+            )
+            state["left_shared"] = True
+
+    def _write_probes(self, cal, event, found):
+        second = self.checker.extra_principals[0]
+        client = second.client
+        href = self._principal_url(second)
+        if href is None:
+            self.set_feature(
+                self.WRITE,
+                self._unknown(
+                    "the second account's DAV:principal-URL cannot be read, and an entry names it (section 4.2)"
+                ),
+            )
+            return
+        hrefs = {_href_path(href), _href_path(second.url)}
+        if _href_path(getattr(self.checker.principal, "url", "")) in hrefs:
+            self.set_feature(self.WRITE, self._unknown("the second account is the same principal as the first"))
+            return
+        tree = found["tree"]
+        entries = _parse_acl(found["acl"])
+        state = {
+            "url": cal.url,
+            ## Section 8.1: an ACL request replaces the entries that are
+            ## neither protected nor inherited.  One naming the second account
+            ## can only be a leftover of the tool, on its own calendar.
+            "entries": [
+                e.element for e in entries if not e.protected and not e.inherited and not self._names(e, hrefs)
+            ],
+            "protected": [e.element for e in entries if e.protected and not e.inherited],
+            "href": href,
+            "with_protected": False,
+            "empty_grant": False,
+            "left_shared": False,
+        }
+        event_url = str(event.url)
+        probes = {"read": lambda: self._reads(client, event_url)}
+        if self.feature_check_result("freebusy-query"):
+            probes["free-busy"] = lambda: self._free_busy(client, cal.url)
+        before = {name: probe() for name, probe in probes.items()}
+
+        privileges = tree.settable(DAV_READ) if DAV_READ in tree else [DAV_READ]
+        ## SOGo has DAV:read abstract with nothing under it that is not: then
+        ## DAV:read itself is asked for, and the answer says what it takes
+        abstract = not privileges
+        privileges = privileges or [DAV_READ]
+        outcome = None
+        try:
+            outcome = self._grant(state, href, privileges)
+            shown = after = content = None
+            if outcome.kind == "accepted":
+                shown = self._in_acl(state["url"], hrefs)
+                if before["read"] is False:
+                    after = self._poll(probes["read"])
+                    if after:
+                        content = self._shown(client, "GET", event_url)
+        finally:
+            restored = self._restore(state, hrefs, probes, before, outcome)
+        if shown and self._acl_empty:
+            self.set_feature(
+                self.ACL,
+                {
+                    "support": "full",
+                    "behaviour": "DAV:acl is empty: the owner's own privileges are in no entry, and a grant made "
+                    "with the ACL method shows up in it",
+                },
+            )
+        self._grade_write(outcome, state, shown, before["read"], after, restored, privileges, abstract, content)
+        if outcome.kind != "accepted":
+            return
+        if not restored:
+            self.set_feature(self.FREE_BUSY, self._unknown("the ACL could not be put back after the read grant"))
+            return
+        self._free_busy_probe(state, href, hrefs, probes, before, tree, client, event_url)
+
+    def _in_acl(self, url, hrefs):
+        """Whether DAV:acl names the second account; None where it can't be read"""
+        try:
+            found, _ = self._propfind(self.client, url, "acl")
+        except (DAVError, OSError):
+            return None
+        if found is None:
+            return None
+        return any(self._names(e, hrefs) and e.grant for e in _parse_acl(found))
+
+    def _not_restored(self, state):
+        if state["left_shared"]:
+            return "; the ACL could not be put back, nor the calendar deleted: it may be left shared"
+        return "; the ACL could not be put back afterwards (the calendar was deleted instead)"
+
+    def _grade_write(self, outcome, state, shown, before, after, restored, privileges, abstract=False, content=None):
+        granted = _local_names(privileges)
+        if abstract:
+            granted += " (abstract in the supported-privilege-set, with nothing under it that is not)"
+        if outcome.kind != "accepted":
+            self.set_feature(self.WRITE, self._refusal(outcome, granted))
+            return
+        notes = []
+        if state["with_protected"]:
+            notes.append(
+                "accepted only with the protected entries repeated in it, which section 8.1 has a client leave out"
+            )
+        if state["empty_grant"]:
+            notes.append(
+                "an ACL request leaving the entry out is answered with success and keeps it, which section 8.1 "
+                "has take it away; sending it with an empty grant does"
+            )
+        note = "".join(f"; {n}" for n in notes)
+        if restored is None:
+            write = self._unknown(
+                f"a grant of {granted} is accepted, but whether an ACL request took it away again got no answer "
+                "(the calendar was deleted instead)"
+            )
+        elif not restored:
+            write = {
+                "support": "broken",
+                "behaviour": f"a grant of {granted} is accepted, but an ACL request taking it away again "
+                f"does not take effect{note}{self._not_restored(state)}",
+            }
+        elif shown or shown is None and after:
+            unread = "" if shown else "; DAV:acl could not be read back after the grant"
+            write = {"support": "quirk" if notes or abstract else "full"}
+            if notes or abstract or unread:
+                write["behaviour"] = f"a grant of {granted} is accepted{note}{unread}"
+        elif shown is None:
+            write = self._unknown("DAV:acl could not be read back after the grant")
+        elif after:
+            write = {
+                "support": "quirk",
+                "behaviour": f"a grant of {granted} is accepted and takes effect, but is not in the DAV:acl read back{note}",
+            }
+        elif after is False:
+            write = {
+                "support": "broken",
+                "behaviour": f"a grant of {granted} is accepted, but is neither in the DAV:acl read back nor in effect{note}",
+            }
+        else:
+            write = self._unknown("the grant is not in the DAV:acl read back, and whether it took effect is not known")
+        self.set_feature(self.WRITE, write)
+        if before:
+            effective = self._unknown("the second account can read the calendar before any grant")
+        elif before is None or after is None:
+            effective = self._unknown("the second account's GET of the event got no answer")
+        elif after and content:
+            effective = {"support": "full"}
+        elif after and content == []:
+            effective = {
+                "support": "broken",
+                "behaviour": f"a grant of {granted} lets the second account GET only a placeholder of the event, "
+                "without its SUMMARY, DESCRIPTION or LOCATION",
+            }
+        elif after:
+            effective = self._unknown(
+                "the second account's GET of the event worked once, and the next got no answer or no event"
+            )
+        else:
+            effective = {
+                "support": "unsupported",
+                "behaviour": f"a grant of {granted} is accepted, but the second account still cannot read an event",
+            }
+        self.set_feature(self.EFFECTIVE, effective)
+
+    def _free_busy_probe(self, state, href, hrefs, probes, before, tree, client, event_url):
+        if "free-busy" not in probes:
+            self.set_feature(self.FREE_BUSY, self._unknown("a free-busy-query does not work for the owner"))
+            return
+        if tree and READ_FREE_BUSY not in tree:
+            self.set_feature(
+                self.FREE_BUSY,
+                {"support": "unsupported", "behaviour": "CALDAV:read-free-busy is not in the supported-privilege-set"},
+            )
+            return
+        privileges = tree.settable(READ_FREE_BUSY) if READ_FREE_BUSY in tree else [READ_FREE_BUSY]
+        cal_url = state["url"]
+        earlier = self._leaked(self._exposure(client, cal_url, event_url))
+        if earlier:
+            self.set_feature(
+                self.FREE_BUSY, self._unknown(f"the second account sees the event before any grant: {earlier}")
+            )
+            return
+        outcome = None
+        try:
+            outcome = self._grant(state, href, privileges)
+            busy = exposure = None
+            if outcome.kind == "accepted":
+                busy = self._poll(probes["free-busy"])
+                exposure = self._exposure(client, cal_url, event_url)
+        finally:
+            restored = self._restore(state, hrefs, probes, before, outcome)
+        if restored is False:
+            self.record_worse(
+                self.WRITE,
+                {
+                    "support": "broken",
+                    "behaviour": "a grant of read-free-busy alone is accepted, but an ACL request taking it away "
+                    f"again does not take effect{self._not_restored(state)}",
+                },
+            )
+        self.set_feature(self.FREE_BUSY, self._grade_free_busy(outcome, before, busy, exposure, restored, state))
+
+    def _grade_free_busy(self, outcome, before, busy, exposure, restored, state):
+        if outcome.kind != "accepted":
+            verdict = self._refusal(outcome, "read-free-busy alone")
+        else:
+            leaked = self._leaked(exposure)
+            channels = exposure["channels"]
+            placeholders = [c for c, fields in channels.items() if isinstance(fields, list) and not fields]
+            unanswered = [c for c, fields in channels.items() if fields is None] + exposure["unanswered"]
+            if leaked:
+                verdict = {
+                    "support": "broken",
+                    "behaviour": f"a grant of read-free-busy alone shows the second account the event: {leaked}",
+                }
+            elif before["free-busy"]:
+                verdict = self._unknown(
+                    "the second account gets the busy time before any grant (nothing of the event shows after it)"
+                )
+            elif before["free-busy"] is None:
+                verdict = self._unknown("the second account's free-busy-query got no answer before the grant")
+            elif unanswered:
+                verdict = self._unknown(
+                    f"some of the second account's requests for the event got no answer: {', '.join(unanswered)}"
+                )
+            elif busy:
+                verdict = {"support": "full"}
+                if placeholders:
+                    verdict["behaviour"] = (
+                        f"the second account gets a placeholder of the event, none of its data, through "
+                        f"{' and '.join(placeholders)}"
+                    )
+            elif busy is False:
+                verdict = {
+                    "support": "unsupported",
+                    "behaviour": "a grant of read-free-busy alone is accepted, but the second account still gets "
+                    "no busy time for the event",
+                }
+            else:
+                verdict = self._unknown("the second account's free-busy-query got no answer")
+        if restored is None:
+            verdict = self._unknown(
+                "whether the read-free-busy grant was taken away again got no answer (the calendar was deleted)"
+            )
+        elif not restored:
+            verdict = dict(verdict, behaviour=(verdict.get("behaviour") or "works") + self._not_restored(state))
+        return verdict

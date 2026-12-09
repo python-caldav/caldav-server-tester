@@ -15,6 +15,53 @@ Once the caldav release that defines a feature is the floor in
 from caldav.compatibility_hints import FeatureSet
 
 FUTURE_FEATURES: dict[str, dict] = {
+    ## caldav-server-tester roadmap item 3.3 (RFC 3744), not yet in caldav
+    "acl": {
+        "description": "RFC 3744 (WebDAV access control) on a calendar: the properties a client reads to learn who may do what there, and the ACL method that changes it.  The subfeatures are probed on a calendar the tester makes for it.  'unknown' by default, as each subfeature: a server not probed is not known to have any of it.",
+        "default": {"support": "unknown"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc3744"],
+    },
+    "acl.current-user-privilege-set": {
+        "description": "A calendar has the DAV:current-user-privilege-set property (RFC 3744 section 5.4), and it is plausible: the owner of a calendar it can read and write holds DAV:read and DAV:write there, named or through an aggregate such as DAV:all, or where the server has them abstract, privileges under them (the supported-privilege-set says what an aggregate contains).  It is what a client reads to tell a read-only calendar from a writable one.  'unsupported' when the property is missing, 'broken' when it leaves out read or write, 'ungraceful' when a PROPFIND for it is refused.  'unknown' when it holds only the server's own privileges and no supported-privilege-set naming a standard one says what they contain.",
+        "default": {"support": "unknown"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc3744#section-5.4"],
+    },
+    "acl.read": {
+        "description": "A calendar has the DAV:acl property (RFC 3744 section 5.5), its access control entries.  The behaviour counts them, and the protected and inherited ones.  An empty one is fine where a grant made with the ACL method then shows up in it (Stalwart lists no entry for the owner, but lists such a grant), the behaviour saying so; empty with no such grant seen is 'unknown', as a stub answering an empty DAV:acl looks the same (Zimbra, which refuses the grant).  'quirk' when an entry names its principal as an href to a property rather than as a principal (sabre/dav does so on principal resources, as '<href>/dav/{DAV:}owner/</href>', not on calendars).  'unsupported' when it is missing (Xandikos, Radicale), 'ungraceful' when a PROPFIND for it is refused.",
+        "default": {"support": "unknown"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc3744#section-5.5"],
+    },
+    "acl.owner": {
+        "description": "A calendar has the DAV:owner property (RFC 3744 section 5.1), the href of its owner's principal.  The behaviour says where that is another URL than the current-user-principal's.  'unsupported' when it is missing or empty (Ox), 'ungraceful' when a PROPFIND for it is refused.",
+        "default": {"support": "unknown"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc3744#section-5.1"],
+    },
+    "acl.supported-privilege-set": {
+        "description": "A calendar has the DAV:supported-privilege-set property (RFC 3744 section 5.3): the privileges an ACL may name, which aggregates contain which, and which are abstract, so no entry may name them.  A client granting a privilege needs it: where DAV:read is abstract, read access is granted by naming the privileges under it.  The behaviour lists the standard privileges that are abstract (SOGo has DAV:read and DAV:write abstract, with nothing under DAV:read that is not).  'unsupported' when it is missing (Xandikos, Radicale) or empty (Zimbra), 'ungraceful' when a PROPFIND for it is refused.",
+        "default": {"support": "unknown"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc3744#section-5.3"],
+    },
+    "acl.acl-restrictions": {
+        "description": "A calendar has the DAV:acl-restrictions property (RFC 3744 section 5.6), which says what ACLs the server refuses: grant-only (no deny entries), no-invert, deny-before-grant, required-principal.  The extra key values lists those it has; an empty property (CCS) has none.  'unsupported' when it is missing (Bedework, Xandikos, Radicale), 'ungraceful' when a PROPFIND for it is refused.",
+        "default": {"support": "unknown"},
+        "extra_keys": {"values": "The restrictions the property lists."},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc3744#section-5.6"],
+    },
+    "acl.write": {
+        "description": "The owner of a calendar can change its ACL with the ACL method (RFC 3744 section 8.1): a request adding an entry that grants a second user read access (DAV:read, or the privileges under it where it is abstract), the entries neither protected nor inherited kept, is accepted, and the entry is in the DAV:acl read back.  Probed only with a second account configured, whose DAV:principal-URL names it in the entry, on a calendar the tester makes, whose ACL is put back afterwards.  'quirk' when it is accepted only with the protected entries repeated in the request, which section 8.1 has a client leave out, when the entry takes effect but is not in DAV:acl, or when a request leaving the entry out keeps it and only sending it with an empty grant takes it away (DAViCal).  'unsupported' when the request is refused with 405 or 501, or with another 4xx naming no precondition about the request: sabre/dav (Baikal, Nextcloud, Davis) answers 409 no-ace-conflict without the protected entries and 403 with them, as it shares calendars through the calendarserver sharing extension instead; SOGo answers 405.  'unknown' when it is refused with 400 (Zimbra) or a precondition about the request the tester built (section 8.1.1: recognized-principal, no-abstract, not-supported-privilege, an ACE conflict and the like; Cyrus answers 403 recognized-principal for any principal), the behaviour naming it, as the fault may be the tester's; also when the second account's principal-URL cannot be read, or whether the grant was taken away again got no answer (the calendar is deleted then).  'ungraceful' when it fails with another server error, 'broken' when it is accepted and does nothing, or no ACL request takes the entry away again, for a grant of read or of read-free-busy.  Where it is not supported, its subfeatures are not probed.",
+        "default": {"support": "unknown"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc3744#section-8.1"],
+    },
+    "acl.write.effective": {
+        "description": "A grant of read access to a second user with the ACL method (see acl.write) takes effect: that user can then GET an event in the calendar, with its data, which it could not before.  RFC 3744 does not say how an entry on a collection applies to what it holds; this asks for the plain case.  'unsupported' when the grant is accepted but the user still cannot read the event; 'broken' when the user gets only a placeholder of it, without its SUMMARY, DESCRIPTION or LOCATION.  'unknown' when the user can read it before any grant, or a GET of it gets no answer, or no event the second time.",
+        "default": {"support": "unknown"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc3744#section-8.1"],
+    },
+    "acl.write.read-free-busy": {
+        "description": "CALDAV:read-free-busy (RFC 4791 section 6.1.1) can be granted alone with the ACL method, and does what it is for: a second user granted it gets the calendar's busy time from a free-busy-query (a FREEBUSY period over the event), and nothing of the events.  RFC 4791 has a server support it.  Judged on what the user sees of an event with a marker value in SUMMARY, DESCRIPTION, LOCATION, an ATTENDEE and a VALARM's DESCRIPTION: a placeholder in its place (a SUMMARY of 'Busy') is fine.  'unsupported' when it is not in the supported-privilege-set, or the grant is refused (graded as for acl.write) or gives no busy time; 'broken' when a marker shows in a GET, calendar-multiget or calendar-query answer, or when a calendar-query text-match finds the event by a marker value and not by one a character off, so the values can be guessed (the behaviour names the request and the field).  'unknown' where a free-busy-query does not work for the owner, where the event shows before any grant, where any of those requests gets no answer and nothing leaks, or where the second user gets the busy time before any grant and nothing leaks (CCS gives it to every authenticated user).",
+        "default": {"support": "unknown"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc4791#section-6.1.1"],
+    },
     ## caldav-server-tester roadmap item 4.1, not yet in caldav
     "search.text.negate": {
         "description": "A text-match with negate-condition=\"yes\" (RFC 4791 section 9.7.5) matches where the same text-match without it does not: a prop-filter on SUMMARY with a negated text-match finds the events whose SUMMARY does not contain the text.  'unsupported' when the attribute is ignored and the un-negated result set comes back: the complement of what was asked for, which nothing in the answer gives away.  'broken' when another set comes back, such as every event or none; 'ungraceful' when the query is refused.  'unknown' where a plain text-match does not find just the one event it should, so there is nothing to compare with (Ox, SOGo and Robur ignore it, Bedework 3 and 5 find nothing).  Events with a CLASS other than PUBLIC are not counted: Zimbra matches no text-match against them, plain or negated.  Where it is not set, it takes the value of search.text, as sub-features do.  A library path depends on it: where search.text is supported, a todo search with include_completed=False sends a negated text-match on STATUS to the server.  search() checks the negated operators (!contains, !=) client-side whatever this says (https://github.com/python-caldav/caldav/issues/568).",
