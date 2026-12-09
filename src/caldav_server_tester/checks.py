@@ -498,45 +498,24 @@ class CheckWWWAuthenticate(Check):
     def _propfind_without_credentials(self) -> _AuthChallenge:
         """PROPFIND the CalDAV URL with the credentials deliberately left off.
 
-        On a throwaway session rather than the client's own, which is not as
-        anonymous as it looks: a session carries cookies, so a server that
-        handed one out during the authenticated connect would answer this as
-        the logged-in user, and the probe would grade it "unknown" - an
-        abstention that reads like a considered one.  ``trust_env`` is turned
-        off for the same reason, since the HTTP library substitutes ~/.netrc
-        credentials whenever no auth object is passed.
-
-        Everything else the user configured is copied across - TLS, proxy,
-        timeout and the client's own headers, User-Agent included - so that the
+        By ``_raw_request``, whose throwaway session matters here: the client's
+        own carries cookies, so a server that handed one out during the
+        authenticated connect would answer this as the logged-in user, and the
+        probe would grade it "unknown" - an abstention that reads like a
+        considered one.  Everything else the user configured goes along, so the
         probe is the request the rest of the run makes, minus the credentials.
         """
         client = self.client
-        url = str(client.url)
-        headers = {k: v for k, v in dict(client.headers).items() if k.lower() != "authorization"}
-        headers["Content-Type"] = 'application/xml; charset="utf-8"'
-        headers["Depth"] = "0"
-        ## Whatever HTTP library the client was built on - niquests, requests,
-        ## an injected fake - never one named here.
-        session = type(client.session)()
-        try:
-            session.trust_env = False
-            response = session.request(
-                "PROPFIND",
-                url,
-                data=self.UNAUTHENTICATED_PROPFIND,
-                headers=headers,
-                proxies={urlsplit(url).scheme: client.proxy} if client.proxy else None,
-                auth=None,
-                timeout=client.timeout,
-                verify=client.ssl_verify_cert,
-                cert=client.ssl_cert,
-            )
-            ## Case-insensitively, so that a response object whose headers are a
-            ## plain dict is read the same as the library's own.
-            challenge = CaseInsensitiveDict(response.headers).get("WWW-Authenticate", "") or ""
-            return _AuthChallenge(response.status_code, challenge.strip())
-        finally:
-            session.close()
+        response = self._raw_request(
+            "PROPFIND",
+            str(client.url),
+            data=self.UNAUTHENTICATED_PROPFIND,
+            headers={"Content-Type": 'application/xml; charset="utf-8"', "Depth": "0"},
+        )
+        ## Case-insensitively, so that a response object whose headers are a
+        ## plain dict is read the same as the library's own.
+        challenge = CaseInsensitiveDict(response.headers).get("WWW-Authenticate", "") or ""
+        return _AuthChallenge(response.status_code, challenge.strip())
 
 
 class CheckWellKnown(Check):
@@ -546,6 +525,10 @@ class CheckWellKnown(Check):
     and verifies the server responds with a 3xx redirect or 200 OK.
 
     Marked unknown for localhost/test servers where well-known is not applicable.
+
+    Both requests go out by ``_raw_request``, with the proxy, timeout and TLS
+    settings of the rest of the run, so a self-signed test server or a proxy
+    does not pass for a server without discovery.
     """
 
     features_to_be_checked = {"well-known"}
@@ -570,7 +553,7 @@ class CheckWellKnown(Check):
         well_known_url = f"{base}/.well-known/caldav"
 
         try:
-            response = self.client.session.get(well_known_url, allow_redirects=False, timeout=10)
+            response = self._raw_request("GET", well_known_url, allow_redirects=False)
         except Exception as e:
             self.set_feature("well-known", {"support": "unknown", "behaviour": f"request failed: {e}"})
             return
@@ -585,7 +568,7 @@ class CheckWellKnown(Check):
             answers 200 for every path.
             """
             try:
-                probe = self.client.session.request("OPTIONS", target, allow_redirects=True, timeout=10)
+                probe = self._raw_request("OPTIONS", target, allow_redirects=True)
             except Exception:
                 return None
             return "calendar-access" in probe.headers.get("DAV", "").lower()

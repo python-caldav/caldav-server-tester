@@ -14,6 +14,7 @@ on such a server the answer says which ``auth_type`` has to be pinned in the
 profile, rather than left to negotiation.
 """
 
+import urllib.request
 from unittest.mock import Mock
 
 import pytest
@@ -207,11 +208,12 @@ class TestWhatIsSent:
         kwargs = self._sent(ssl_cert=("client.pem", "client.key")).calls[0][2]
         assert kwargs["cert"] == ("client.pem", "client.key")
 
-    def test_a_proxy_is_passed_on_keyed_by_scheme(self) -> None:
+    def test_a_proxy_is_passed_on_for_both_schemes(self) -> None:
         kwargs = self._sent(proxy="http://proxy.example.com:8080").calls[0][2]
-        assert kwargs["proxies"] == {"https": "http://proxy.example.com:8080"}
+        assert kwargs["proxies"] == {"http": "http://proxy.example.com:8080", "https": "http://proxy.example.com:8080"}
 
-    def test_no_proxy_means_no_proxy_dict(self) -> None:
+    def test_no_proxy_means_no_proxy_dict(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(urllib.request, "getproxies", dict)
         assert self._sent().calls[0][2]["proxies"] is None
 
     def test_the_clients_own_headers_travel_with_the_probe(self) -> None:

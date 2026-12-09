@@ -1309,28 +1309,60 @@ class TestCheckWellKnown:
     """Test CheckWellKnown with mocked HTTP responses"""
 
     def create_checker_with_mock_client(
-        self, url: str = "https://caldav.example.com/dav/", dav_header: str = "1, 2, 3, calendar-access"
+        self,
+        url: str = "https://caldav.example.com/dav/",
+        dav_header: str = "1, 2, 3, calendar-access",
+        get=None,
+        options=None,
+        **settings,
     ) -> tuple:
-        """``dav_header`` is what an OPTIONS on the discovery target answers with.
+        """``get`` is what the GET of /.well-known/caldav answers (a status code,
+        a ``(status, headers)`` pair or an exception); ``dav_header`` is what an
+        OPTIONS on the discovery target answers with, unless ``options`` (an
+        exception) says it fails.
 
         The default advertises calendar-access, i.e. discovery really landed on
-        a CalDAV server; pass something else for a target that does not.
+        a CalDAV server; pass something else for a target that does not.  The
+        connection settings are spelled out, since a bare ``Mock`` would make up
+        a truthy proxy.
         """
         client = Mock()
         client.features = FeatureSet()
         client.url = url
-        options = Mock()
-        options.headers = {"DAV": dav_header}
-        client.session.request.return_value = options
+        client.proxy = None
+        client.timeout = 42
+        client.ssl_verify_cert = True
+        client.ssl_cert = None
+        client.headers = {"User-Agent": "python-caldav/3.7.0"}
+        for key, value in settings.items():
+            setattr(client, key, value)
+        if isinstance(get, int):
+            get = (get, {})
+
+        def request(method, target, **kwargs):
+            outcome = get if method == "GET" else options
+            if isinstance(outcome, Exception):
+                raise outcome
+            response = Mock()
+            if method == "GET":
+                response.status_code, response.headers = outcome
+            else:
+                response.status_code, response.headers = 200, {"DAV": dav_header}
+            return response
+
+        ## The probe sends from a throwaway ``type(client.session)()``, so the
+        ## recorder sits on the class, shared by every instance made from it.
+        shared = Mock(side_effect=request)
+        client.session = type("_WellKnownSession", (), {"request": shared, "close": lambda self: None})()
         checker = ServerQuirkChecker(client, debug_mode=None)
         return checker, client
 
+    @staticmethod
+    def _calls(client, method) -> list:
+        return [c for c in client.session.request.call_args_list if c.args[0] == method]
+
     def test_redirect_to_a_caldav_server_is_full(self) -> None:
-        checker, client = self.create_checker_with_mock_client()
-        mock_response = Mock()
-        mock_response.status_code = 301
-        mock_response.headers = {"Location": "/remote.php/dav/"}
-        client.session.get.return_value = mock_response
+        checker, client = self.create_checker_with_mock_client(get=(301, {"Location": "/remote.php/dav/"}))
 
         CheckWellKnown(checker).run_check()
 
@@ -1340,33 +1372,21 @@ class TestCheckWellKnown:
     def test_redirect_to_something_that_is_not_caldav_is_unsupported(self) -> None:
         """A front-end that sends unknown paths to /login answers the GET with a
         redirect too - discovery that lands there has not worked."""
-        checker, client = self.create_checker_with_mock_client(dav_header="1, 2")
-        mock_response = Mock()
-        mock_response.status_code = 302
-        mock_response.headers = {"Location": "/login"}
-        client.session.get.return_value = mock_response
+        checker, client = self.create_checker_with_mock_client(dav_header="1, 2", get=(302, {"Location": "/login"}))
 
         CheckWellKnown(checker).run_check()
 
         assert checker.features_checked.is_supported("well-known", str) == "unsupported"
 
     def test_redirect_without_a_location_is_unsupported(self) -> None:
-        checker, client = self.create_checker_with_mock_client()
-        mock_response = Mock()
-        mock_response.status_code = 301
-        mock_response.headers = {}
-        client.session.get.return_value = mock_response
+        checker, client = self.create_checker_with_mock_client(get=301)
 
         CheckWellKnown(checker).run_check()
 
         assert checker.features_checked.is_supported("well-known", str) == "unsupported"
 
     def test_200_from_a_caldav_server_is_full(self) -> None:
-        checker, client = self.create_checker_with_mock_client()
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        client.session.get.return_value = mock_response
+        checker, client = self.create_checker_with_mock_client(get=200)
 
         CheckWellKnown(checker).run_check()
 
@@ -1374,42 +1394,30 @@ class TestCheckWellKnown:
 
     def test_200_from_something_that_is_not_caldav_is_unsupported(self) -> None:
         """An SPA serving index.html for every path answers 200 here."""
-        checker, client = self.create_checker_with_mock_client(dav_header="")
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        client.session.get.return_value = mock_response
+        checker, client = self.create_checker_with_mock_client(dav_header="", get=200)
 
         CheckWellKnown(checker).run_check()
 
         assert checker.features_checked.is_supported("well-known", str) == "unsupported"
 
     def test_target_that_cannot_be_reached_is_unknown(self) -> None:
-        checker, client = self.create_checker_with_mock_client()
-        mock_response = Mock()
-        mock_response.status_code = 301
-        mock_response.headers = {"Location": "/dav/"}
-        client.session.get.return_value = mock_response
-        client.session.request.side_effect = Exception("Connection refused")
+        checker, client = self.create_checker_with_mock_client(
+            get=(301, {"Location": "/dav/"}), options=Exception("Connection refused")
+        )
 
         CheckWellKnown(checker).run_check()
 
         assert checker.features_checked.is_supported("well-known", str) == "unknown"
 
     def test_404_sets_feature_unsupported(self) -> None:
-        checker, client = self.create_checker_with_mock_client()
-        mock_response = Mock()
-        mock_response.status_code = 404
-        mock_response.headers = {}
-        client.session.get.return_value = mock_response
+        checker, client = self.create_checker_with_mock_client(get=404)
 
         CheckWellKnown(checker).run_check()
 
         assert not checker.features_checked.is_supported("well-known")
 
     def test_request_failure_sets_unknown(self) -> None:
-        checker, client = self.create_checker_with_mock_client()
-        client.session.get.side_effect = Exception("Connection refused")
+        checker, client = self.create_checker_with_mock_client(get=Exception("Connection refused"))
 
         CheckWellKnown(checker).run_check()
 
@@ -1421,19 +1429,55 @@ class TestCheckWellKnown:
         CheckWellKnown(checker).run_check()
 
         assert checker.features_checked.is_supported("well-known", str) == "unknown"
-        client.session.get.assert_not_called()
+        client.session.request.assert_not_called()
 
     def test_well_known_url_constructed_correctly(self) -> None:
-        checker, client = self.create_checker_with_mock_client(url="https://caldav.example.com/dav/calendars/")
-        mock_response = Mock()
-        mock_response.status_code = 404
-        mock_response.headers = {}
-        client.session.get.return_value = mock_response
+        checker, client = self.create_checker_with_mock_client(url="https://caldav.example.com/dav/calendars/", get=404)
 
         CheckWellKnown(checker).run_check()
 
-        call_url = client.session.get.call_args[0][0]
-        assert call_url == "https://caldav.example.com/.well-known/caldav"
+        (get,) = self._calls(client, "GET")
+        assert get.args[1] == "https://caldav.example.com/.well-known/caldav"
+        assert get.kwargs["allow_redirects"] is False
+
+    def test_the_connection_settings_are_honoured(self) -> None:
+        """A self-signed test server, a client certificate or a proxy must not
+        turn into a failed discovery: both requests go out as the rest of the
+        run's do."""
+        checker, client = self.create_checker_with_mock_client(
+            get=(301, {"Location": "/dav/"}),
+            proxy="http://proxy.example.com:8080",
+            ssl_verify_cert=False,
+            ssl_cert=("client.pem", "client.key"),
+        )
+
+        CheckWellKnown(checker).run_check()
+
+        assert checker.features_checked.is_supported("well-known", str) == "full"
+        for method in ("GET", "OPTIONS"):
+            (call,) = self._calls(client, method)
+            assert call.kwargs["proxies"] == {
+                "http": "http://proxy.example.com:8080",
+                "https": "http://proxy.example.com:8080",
+            }, method
+            assert call.kwargs["verify"] is False, method
+            assert call.kwargs["cert"] == ("client.pem", "client.key"), method
+            assert call.kwargs["timeout"] == 42, method
+            assert call.kwargs["headers"]["User-Agent"] == "python-caldav/3.7.0", method
+
+    def test_the_clients_accept_header_is_not_sent(self) -> None:
+        """robur answers a well-known GET carrying caldav's Accept with 406,
+        where caldav's own discovery, sending none, gets its 301."""
+        checker, client = self.create_checker_with_mock_client(
+            get=(301, {"Location": "/calendars"}),
+            headers={"User-Agent": "python-caldav/3.7.0", "Accept": "text/xml, text/calendar"},
+        )
+
+        CheckWellKnown(checker).run_check()
+
+        for method in ("GET", "OPTIONS"):
+            (call,) = self._calls(client, method)
+            assert "Accept" not in call.kwargs["headers"], method
 
 
 class TestCleanupDoesNotDeleteUserData:
