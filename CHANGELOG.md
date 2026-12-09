@@ -36,6 +36,7 @@ This release works with caldav 3.7.0: the tester carries the definitions of the 
 
 ### Fixed
 
+- **`well-known`** uses the configured proxy, TLS settings (`ssl_verify_cert`, `ssl_cert`), timeout and client headers.  It ignored them and waited 10 seconds at most, so a self-signed server or one reached through a proxy could be graded `unknown` ("request failed") although its discovery works.  The probe also no longer sends credentials from `~/.netrc` or the login's cookies.
 - **`save.etag`**: an ETag sent without its quotes (Robur) is a `quirk`, "unquoted", where the quoted form works in If-Match: caldav after 3.7.0 quotes it (with 3.7.0 a client still sends it bare).  It was graded `broken`, as a malformed etag.
 - A checker calendar left renamed to "csc proppatch probe ..." by an interrupted run gets its own name back; every later run used to restore the probe name instead.
 - **`save-load.event.recurrences.exception`** is graded on a GET of the stored event, not on what a search returned.  Bedework 3.10 and 5 were reported as not storing the exception, while it was only the search that left it out.

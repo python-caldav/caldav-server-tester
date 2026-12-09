@@ -3,6 +3,7 @@
 ## DISCLAIMER: those tests are AI-generated, gone through a very quick human QA
 
 import logging
+import urllib.request
 from unittest.mock import Mock
 
 import pytest
@@ -808,3 +809,135 @@ class TestSecondCalendar:
 
         assert check.second_calendar("csc_probe_cal2") is fresh
         principal.make_calendar.assert_called_with(name="csc_probe_cal2")
+
+
+class TestRawRequest:
+    """``Check._raw_request`` - the escape hatch for a request the library would
+    not make - carries the connection settings the user configured, so a probe
+    using it fails for the server's reasons and not for a missing proxy or CA."""
+
+    URL = "https://dav.example.com/.well-known/caldav"
+
+    @staticmethod
+    def _session_class():
+        """A session class recording on itself: the helper sends from a
+        throwaway ``type(client.session)()`` the test holds no reference to."""
+
+        class _Session:
+            shared = Mock()
+            seen_trust_env = []
+            instances = []
+
+            def __init__(self) -> None:
+                self.trust_env = True
+                self.closed = False
+                type(self).instances.append(self)
+
+            def request(self, *args, **kwargs):
+                type(self).seen_trust_env.append(self.trust_env)
+                return type(self).shared(*args, **kwargs)
+
+            def close(self) -> None:
+                self.closed = True
+
+        return _Session
+
+    def _check(self, **overrides) -> Check:
+        client = Mock()
+        client.session = self._session_class()()
+        client.proxy = None
+        client.timeout = 42
+        client.ssl_verify_cert = "/etc/ssl/test-ca.pem"
+        client.ssl_cert = ("client.pem", "client.key")
+        client.headers = {"User-Agent": "python-caldav/3.7.0", "Authorization": "Basic c2VjcmV0"}
+        for key, value in overrides.items():
+            setattr(client, key, value)
+        checker = Mock()
+        checker._client_obj = client
+        return Check(checker)
+
+    def _sent(self, check, *args, **kwargs):
+        check._raw_request("GET", self.URL, *args, **kwargs)
+        recorder = kwargs["session"].request if "session" in kwargs else type(check.client.session).shared
+        ((method, url), sent), *_ = [(c.args, c.kwargs) for c in recorder.call_args_list]
+        assert (method, url) == ("GET", self.URL)
+        return sent
+
+    def test_tls_settings_and_timeout_are_applied(self) -> None:
+        sent = self._sent(self._check())
+        assert sent["verify"] == "/etc/ssl/test-ca.pem"
+        assert sent["cert"] == ("client.pem", "client.key")
+        assert sent["timeout"] == 42
+
+    def test_no_timeout_configured_still_times_out(self) -> None:
+        """A probe that hangs forever ends the run, not just the probe."""
+        assert self._sent(self._check(timeout=None))["timeout"] == 10
+
+    def test_a_proxy_covers_both_schemes(self) -> None:
+        """A redirect from http to https, followed by the OPTIONS probe, must
+        not go around the proxy."""
+        sent = self._sent(self._check(proxy="http://proxy.example.com:8080"))
+        assert sent["proxies"] == {"http": "http://proxy.example.com:8080", "https": "http://proxy.example.com:8080"}
+
+    def test_no_proxy_means_no_proxy_dict(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(urllib.request, "getproxies", dict)
+        assert self._sent(self._check())["proxies"] is None
+
+    def test_environment_proxies_survive_the_throwaway_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The client's own session reads HTTPS_PROXY and friends; the probe's,
+        with trust_env off, would not."""
+        monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://envproxy.example.com:3128"})
+        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
+        assert self._sent(self._check())["proxies"] == {"https": "http://envproxy.example.com:3128"}
+
+    def test_no_proxy_in_the_environment_is_honoured(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://envproxy.example.com:3128"})
+        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: host == "dav.example.com")
+        assert self._sent(self._check())["proxies"] is None
+
+    def test_a_throwaway_session_without_trust_env_is_used(self) -> None:
+        """The client's session carries the login's cookies, and with trust_env
+        on the HTTP library substitutes ~/.netrc credentials for a missing auth."""
+        check = self._check()
+        self._sent(check)
+        session_class = type(check.client.session)
+        (probe_session,) = [s for s in session_class.instances if s is not check.client.session]
+        assert session_class.seen_trust_env == [False]
+        assert probe_session.closed
+
+    def test_a_client_without_a_proxy_attribute_is_handled(self) -> None:
+        check = self._check()
+        del check.client.proxy
+        assert self._sent(check)["proxies"] is None
+
+    def test_the_clients_headers_go_along_without_credentials(self) -> None:
+        sent = self._sent(self._check(), headers={"Depth": "0"})
+        assert sent["headers"] == {"User-Agent": "python-caldav/3.7.0", "Depth": "0"}
+        assert sent["auth"] is None
+
+    def test_the_clients_content_negotiation_headers_stay_behind(self) -> None:
+        """The client's Accept and Content-Type describe its DAV bodies, not a
+        probe: robur answers a well-known GET carrying caldav's
+        ``Accept: text/xml, text/calendar`` with 406."""
+        headers = {
+            "User-Agent": "python-caldav/3.7.0",
+            "accept": "text/xml, text/calendar",
+            "Content-Type": "text/xml",
+        }
+        sent = self._sent(self._check(headers=headers))
+        assert sent["headers"] == {"User-Agent": "python-caldav/3.7.0"}
+
+    def test_the_caller_may_still_set_content_type(self) -> None:
+        sent = self._sent(self._check(), headers={"Content-Type": "application/xml"})
+        assert sent["headers"]["Content-Type"] == "application/xml"
+
+    def test_the_caller_overrides_a_setting(self) -> None:
+        sent = self._sent(self._check(), timeout=3, allow_redirects=False)
+        assert sent["timeout"] == 3
+        assert sent["allow_redirects"] is False
+
+    def test_another_session_can_be_used(self) -> None:
+        check = self._check()
+        session = Mock()
+        self._sent(check, session=session)
+        type(check.client.session).shared.assert_not_called()

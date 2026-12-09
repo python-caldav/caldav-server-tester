@@ -1,6 +1,8 @@
 import copy
 import logging
 import time
+import urllib.request
+from urllib.parse import urlsplit
 
 from caldav import __version__ as caldav_version
 from caldav.compatibility_hints import _RENAMED_FEATURES, FeatureSet, write_delay
@@ -107,6 +109,68 @@ class Check:
     def __init__(self, checker):
         self.checker = checker
         self.client = checker._client_obj
+
+    ## The timeout for a raw request when the client has none: a probe that
+    ## hangs ends the whole run.  The library falls back to the same 10s for its
+    ## own RFC 6764 lookup.
+    RAW_REQUEST_TIMEOUT = 10
+
+    _RAW_REQUEST_DROPPED_HEADERS = frozenset({"authorization", "accept", "content-type"})
+
+    def _raw_request(self, method, url, *, session=None, headers=None, **kwargs):
+        """Send a request the caldav library would not make, without credentials.
+
+        For probes that need what ``client.request()`` does not offer - no
+        redirect following, no credentials, no auth negotiation.  The connection
+        settings the user configured are applied as the library applies them:
+        proxy (the configured one, else the environment's), timeout, TLS
+        verification, client certificate and the client's own headers, so the
+        probe fails for the server's reasons, not because it went around a proxy
+        or distrusted a self-signed CA the rest of the run trusts.
+
+        Never sends credentials.  ``auth`` is None, and an ``Authorization``
+        header is dropped from the client's headers.  The request goes out on a
+        throwaway session of the client's own HTTP library, not the client's
+        session: that one carries the login's cookies, and with ``trust_env``
+        on the library substitutes ~/.netrc credentials whenever no auth object
+        is passed, so ``trust_env`` is off here.  The client's ``Accept`` and
+        ``Content-Type`` stay behind too: they describe its DAV bodies, not a
+        probe (robur answers a well-known GET with caldav's ``Accept`` with
+        406); a probe that sends a body sets its own.
+
+        ``headers`` are added on top of the client's; any other keyword
+        overrides a setting or is passed through.  A ``session`` given is used
+        as it is.
+        """
+        client = self.client
+        sent = {k: v for k, v in dict(client.headers).items() if k.lower() not in self._RAW_REQUEST_DROPPED_HEADERS}
+        sent.update(headers or {})
+        kwargs.setdefault("proxies", self._raw_request_proxies(url))
+        kwargs.setdefault("timeout", self.RAW_REQUEST_TIMEOUT if client.timeout is None else client.timeout)
+        kwargs.setdefault("verify", client.ssl_verify_cert)
+        kwargs.setdefault("cert", client.ssl_cert)
+        kwargs.setdefault("auth", None)
+        if session is not None:
+            return session.request(method, url, headers=sent, **kwargs)
+        ## Whatever HTTP library the client was built on - niquests, requests,
+        ## an injected fake - never one named here.
+        session = type(client.session)()
+        try:
+            session.trust_env = False
+            return session.request(method, url, headers=sent, **kwargs)
+        finally:
+            session.close()
+
+    def _raw_request_proxies(self, url):
+        """The proxies for a raw request: the configured proxy for both schemes,
+        as a redirect may change the scheme, else what the environment says,
+        which the throwaway session no longer reads by itself."""
+        proxy = getattr(self.client, "proxy", None)
+        if proxy:
+            return {"http": proxy, "https": proxy}
+        if urllib.request.proxy_bypass(urlsplit(url).hostname or ""):
+            return None
+        return urllib.request.getproxies() or None
 
     def set_feature(self, feature, value=True):
         if feature in self._unavailable_features:

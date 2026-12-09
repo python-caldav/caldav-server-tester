@@ -243,24 +243,6 @@ The fix is to record a fragile verdict's retry window under a key of its own
 (`retry-window`), keep `delay` for asynchronous processing only, and have
 `record_worse` carry a displaced `delay` over.
 
-# `auth.www-authenticate` and CheckWellKnown duplicate the raw-HTTP escape hatch
-
-(Clean-context review 2026-09-18, filed rather than fixed.)
-
-Both probes bypass `client.request()` and go at the session directly, because
-they need a request the library would not make.  `CheckWWWAuthenticate` threads
-the client's proxy, timeout, TLS settings and headers through to it;
-`CheckWellKnown` hardcodes `timeout=10` and ignores `proxy`,
-`ssl_verify_cert` and `ssl_cert` altogether, so a `/.well-known/caldav` probe
-against a self-signed test server or through a proxy fails for reasons that have
-nothing to do with the server's discovery support.
-
-A `Check._raw_request(method, url, **kwargs)` in `checks_base.py` applying the
-client's connection settings would serve both, and fixing well-known's
-config-blindness is the part that changes a verdict on a real server — which is
-why it wants a run against the fleet rather than being folded into an unrelated
-commit.
-
 # Leftovers found on Infomaniak, 2026-10-05
 
 (Found while cleaning the Infomaniak test account, not yet investigated.)
