@@ -136,6 +136,24 @@ class TestProppatchDelay:
         _run(checker)
         assert state["writes"][-1][0] == "My calendar"
 
+    def test_the_display_name_is_restored_when_the_probe_is_interrupted(self, monkeypatch) -> None:
+        """--caldav-calendar may name the user's own calendar: a connection
+        lost or a Ctrl-C while the probe name is on it must not leave it so."""
+        import pytest
+
+        checker, state = _checker(monkeypatch, stale_reads=3)
+        get_properties = checker.calendar.get_properties.side_effect
+
+        def interrupted(elements):
+            if state["writes"] and len(state["writes"]) == 1:
+                raise KeyboardInterrupt
+            return get_properties(elements)
+
+        checker.calendar.get_properties.side_effect = interrupted
+        with pytest.raises(KeyboardInterrupt):
+            CheckProppatchDelay(checker)._run_check()
+        assert state["writes"][-1][0] == "My calendar"
+
     def test_a_name_left_by_an_interrupted_run_is_not_restored(self, monkeypatch) -> None:
         """A run killed between the rename and the restore left the probe name
         behind (seen on Ox); every later run then read it as the original and

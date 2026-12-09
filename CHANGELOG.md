@@ -34,6 +34,10 @@ This release works with caldav 3.7.0: the tester carries the definitions of the 
 - **`save-load.icalendar.tzid-link`** - whether an event whose TZID is a tz database link name (Europe/Oslo, a link to Europe/Berlin), sent with its VTIMEZONE, is stored with that TZID.  Bedework 5 refuses it with 403 `unknownTimezone` (`ungraceful`); `quirk` where it is stored as Europe/Berlin, `unsupported` where another TZID comes back.  A refusal or another TZID counts only where the same event in Europe/Berlin is stored and kept as such.  caldav does not define this feature yet, so the tester adds its definition itself until a caldav release has it.
 - **`save-load.todo.dtstart-without-due`** - whether a task with a DTSTART and no DUE keeps its DTSTART, and if not, whether a DUE beside it makes a difference.  Zimbra drops it, but keeps it beside a DUE.  caldav does not define this feature yet, so the tester adds its definition itself until a caldav release has it.
 
+### Changed
+
+- `USAGE.md` states what the tool will and will not touch when `--caldav-calendar` names a calendar with real data in it, and what can still go wrong, in place of "should be safe".
+
 ### Fixed
 
 - **`save.etag`**: an ETag sent without its quotes (Robur) is a `quirk`, "unquoted", where the quoted form works in If-Match: caldav after 3.7.0 quotes it (with 3.7.0 a client still sends it bare).  It was graded `broken`, as a malformed etag.
