@@ -335,6 +335,7 @@ class CheckGetCurrentUserPrincipal(Check):
             except AssertionError:
                 raise
             except Exception as exc:
+                ## answer-checked: kept for the unknown graded below
                 last_exc = exc
         if last_exc is not None:
             logging.warning(
@@ -900,7 +901,9 @@ class CheckMakeDeleteCalendar(Check):
             ## Use DAVObject.delete directly to bypass Calendar.delete()
             ## workarounds - we want to test the server's raw DELETE behavior
             DAVObject.delete(cal)
-        except DAVError as e:
+        except (DAVError, OSError) as e:
+            ## answer-checked: _grade_failing_delete classifies it and every
+            ## retry's, grading a DELETE nobody answered unknown in place
             return self._grade_failing_delete(cal, cal_id, e, context)
 
         ## Delete throw no exceptions, but was the calendar deleted?
@@ -908,7 +911,9 @@ class CheckMakeDeleteCalendar(Check):
         if gone is None:
             self._settle_unknown.setdefault(
                 "synchronous-write.delete-calendar",
-                "a deletion cannot be observed on a server that creates calendars on access",
+                "a deletion cannot be observed on a server that creates calendars on access"
+                if self.checker.features_checked.is_supported("create-calendar.auto")
+                else "the calendar could not be looked up after the DELETE",
             )
             ## Nothing observable on a server that auto-creates a calendar on
             ## access, and the long-standing reading is to take a clean DELETE
@@ -953,15 +958,29 @@ class CheckMakeDeleteCalendar(Check):
         calls deletion unsupported.  So look before retrying, and keep looking
         between the retries - a delete that lands late is the same thing
         happening slowly.
+
+        A DELETE nobody answered (a gateway, an overload, rate limiting, a lost
+        connection) is retried the same way, but is no evidence of anything:
+        where no DELETE got an answer, the verdict is unknown.  The check goes
+        on rather than stopping there, since every other check needs its
+        verdicts, and the calendar is left as a refused DELETE leaves it.
         """
+        ## The first error the server answered with: what a verdict cites
+        answer = None if unanswered(error) else error
         waited = 0
         while True:
             gone = self._calendar_gone(cal)
             if gone:
+                if answer is None:
+                    return {
+                        "support": "unknown",
+                        "behaviour": f"cannot test, deleting {context} got no answer from the server, "
+                        f"but the calendar is deleted ({error})",
+                    }
                 ## Deleted after all.  The client cannot tell that from the
                 ## response, so it has to catch the error and check - which is
                 ## what "ungraceful" means.
-                behaviour = f"deleting {context} answers an error, but the calendar is deleted ({error})"
+                behaviour = f"deleting {context} answers an error, but the calendar is deleted ({answer})"
                 ## How long it took to go is a settle time like any other.
                 self._sample_settle_delay(
                     "synchronous-write.delete-calendar",
@@ -975,17 +994,32 @@ class CheckMakeDeleteCalendar(Check):
                     return {
                         "support": "unknown",
                         "behaviour": (
-                            f"deleting {context} keeps answering an error, and this server auto-creates "
-                            f"calendars on access, so whether the calendar went away cannot be seen ({error})"
+                            f"deleting {context} keeps answering an error, and whether the calendar went "
+                            f"away cannot be seen: this server auto-creates calendars on access, or a "
+                            f"lookup got no answer ({error})"
                         ),
+                    }
+                if answer is None:
+                    return {
+                        "support": "unknown",
+                        "behaviour": f"cannot test, deleting {context} got no answer from the server "
+                        f"for ~{waited}s ({error})",
                     }
                 return False
             time.sleep(1)
             waited += 1
             try:
                 DAVObject.delete(cal)
-            except DAVError:
+            except (DAVError, OSError) as exc:
+                if answer is None and not unanswered(exc):
+                    answer = exc
                 continue
+            if answer is None:
+                return {
+                    "support": "unknown",
+                    "behaviour": f"cannot test, deleting {context} got no answer from the server "
+                    f"for ~{waited}s before it succeeded ({error})",
+                }
             ## A retry did it, so the outcome is non-deterministic - which is
             ## what "fragile" says, and all it says: asking again a few times is
             ## what a client can do about it, not a diagnosis of why it failed.
@@ -993,7 +1027,7 @@ class CheckMakeDeleteCalendar(Check):
             ## on the one request that was sent.
             return {
                 "support": "fragile",
-                "behaviour": f"deleting {context} raises for ~{waited}s before it succeeds ({error})",
+                "behaviour": f"deleting {context} raises for ~{waited}s before it succeeds ({answer})",
                 "delay": waited,
             }
 
@@ -1007,12 +1041,17 @@ class CheckMakeDeleteCalendar(Check):
 
         ``None`` is the answer on a server that auto-creates a calendar on
         access, where every lookup succeeds and "still there" is therefore not
-        an observation.  Callers must not read that as "still there" - which is
-        why this returns three values and not two.
+        an observation, and where the lookup got no answer.  Callers must not
+        read that as "still there" - which is why this returns three values
+        and not two.
         """
         if self.checker.features_checked.is_supported("create-calendar.auto"):
             return None
-        return not self._calendar_is_accessible(cal)
+        try:
+            cal.events()
+        except (DAVError, OSError) as exc:
+            return None if unanswered(exc) else True
+        return False
 
     def _run_check(self):
         ## This check is where the server's own write delay is measured, so it
@@ -1251,8 +1290,15 @@ class CheckMakeDeleteCalendar(Check):
             cals = self.checker.principal.calendars()
             calname = cals[0].get_display_name()
             self.set_feature("get-current-user-principal.has-calendar", True)
-        except Exception:
-            self.set_feature("get-current-user-principal.has-calendar", False)
+        except Exception as exc:
+            ## Graded in place: the make/delete probing below must go on
+            if unanswered(exc):
+                self.set_feature(
+                    "get-current-user-principal.has-calendar",
+                    {"support": "unknown", "behaviour": f"cannot test, no answer from the server ({exc})"},
+                )
+            else:
+                self.set_feature("get-current-user-principal.has-calendar", False)
 
         ## _try_make_calendar creates the fixed cal_id and deletes it again, so
         ## re-creating that same id afterwards is what tells us whether the
@@ -2372,7 +2418,8 @@ END:VCALENDAR""",
         try:
             server_event = calendar.object_by_uid("csc_simple_event1")
             r = self.client.request(str(server_event.url))
-            self.set_feature("save-load.get-by-url", r.status != 404)
+            status = require_answered_status(r.status, "a GET of the object's URL")
+            self.set_feature("save-load.get-by-url", status != 404)
         except Exception:
             self.set_feature("save-load.get-by-url", None)
 
@@ -2391,7 +2438,8 @@ END:VCALENDAR""",
           percent-encoded path with ``400 Bad Request`` has still failed to
           resolve it;
         * a 5xx is not a miss: that is the server breaking, not the spelling
-          failing, and so is a dropped connection, a timeout or a DNS failure;
+          failing, and so is a dropped connection, a timeout or a DNS failure,
+          and rate limiting (429), the one 4xx that says nothing about the URL;
         * ``AuthorizationError`` (401/403) and ``NotFoundError`` are raised by
           the client *before* a response object exists, so they never show up
           as a status.  Both are misses - this suite documents servers (Robur)
@@ -2404,7 +2452,7 @@ END:VCALENDAR""",
             return False if refusal_status(exc) is not None else None
         except Exception:
             return None
-        if response.status >= 500:
+        if response.status >= 500 or response.status == 429:
             return None
         if response.status >= 400:
             return False
@@ -4112,10 +4160,40 @@ def require_answer(exc):
     a verdict drawn from it would end up in a server profile.  Raised, it ends
     the check, and ``Check.run_check`` records what the check had not probed
     yet as unknown.
+
+    A handler catching any ``Exception`` may pass what it caught: an error
+    that is neither a caldav error nor a failed connection (an ``OSError``,
+    which the HTTP libraries' errors are) is the client failing on what came
+    back, an answer, and is returned like one.
     """
-    if refusal_status(exc) is None:
+    if unanswered(exc):
         raise exc
     return exc
+
+
+def unanswered(exc) -> bool:
+    """Whether ``exc`` is a request that got no answer: a lost connection, a
+    gateway, an overload, rate limiting or a stale-session 401.  Not the
+    client failing on what came back, which is an error of any other kind."""
+    return isinstance(exc, (DAVError, OSError)) and refusal_status(exc) is None
+
+
+def require_answered_status(status, what):
+    """``status``, the status a request came back with, where it is an
+    answer; raised as a ``DAVError``, as caldav would raise it, where a
+    gateway, an overload or rate limiting answered instead.  ``what`` names
+    the request."""
+    if status == 429 or status in TRANSIENT_STATUSES:
+        raise DAVError(f"{what} answered {status}", status=status)
+    return status
+
+
+def no_second_calendar(exc):
+    """Why a probe needing a second calendar cannot test, where making one
+    raised ``exc``"""
+    if refusal_status(exc) is None:
+        return f"cannot test, making a second calendar got no answer from the server ({exc})"
+    return "cannot test, have access to only one calendar"
 
 
 def graded_refusal(exc, refused):
@@ -4914,6 +4992,13 @@ class _RawPut:
             return None
         return response if self._ok(response) else None
 
+    def _get_status(self, url):
+        """The status a GET of ``url`` answers with, None for no answer."""
+        try:
+            return self._status(self.client.request(url))
+        except (DAVError, OSError):
+            return None
+
     def _get_etag(self, url):
         """The ETag header a GET answers with, or None."""
         response = self._get(url)
@@ -5364,13 +5449,6 @@ class CheckNoUidConflict(_RawPut, Check):
     def _quirk(status, precondition, behaviour):
         return {"support": "quirk", "status": int(status), "precondition": precondition, "behaviour": behaviour}
 
-    def _get_status(self, url):
-        """The status a GET of ``url`` answers with, None for no answer."""
-        try:
-            return self._status(self.client.request(url))
-        except (DAVError, OSError):
-            return None
-
     @staticmethod
     def _body(response):
         return response.body if isinstance(response, _StatusOnly) else getattr(response, "raw", None)
@@ -5425,7 +5503,12 @@ class CheckDeleteIfMatch(_RawPut, Check):
         if status is None:
             return self._graded("unknown", "cannot test, a DELETE with a stale If-Match got no answer")
         if 200 <= status < 300:
-            if self._get(url) is None:
+            stored = self._get_status(url)
+            if stored is None:
+                return self._graded(
+                    "unknown", f"cannot test, a DELETE with a stale If-Match answered {status}, and a GET got no answer"
+                )
+            if not 200 <= stored < 300:
                 return self._graded("broken", f"a DELETE with a stale If-Match deleted the object ({status})")
             return self._graded("ungraceful", f"a DELETE with a stale If-Match answered {status}, but kept the object")
         if status != 412:
@@ -6937,7 +7020,8 @@ class CheckSearch(Check):
                     bare = list(
                         _filter_fixture_window(c.search(post_filter=False, compatibility_workarounds=False), base)
                     )
-                except Exception:
+                except Exception as exc:
+                    require_answer(exc)
                     bare = None
                 present: dict[str, set[str]] = {}
                 for obj in bare or []:
@@ -6950,11 +7034,12 @@ class CheckSearch(Check):
                                 c.search(post_filter=False, compatibility_workarounds=False, **kwargs), base
                             )
                         )
-                    except Exception:
+                    except Exception as exc:
                         ## The server may refuse to search for a component type
                         ## it does not support at all (e.g. VJOURNAL on CCS); it
                         ## cannot misclassify what it won't search for, so skip
-                        ## it as a reference.
+                        ## it as a reference.  Not where it did not answer.
+                        require_answer(exc)
                         continue
                     typed_urls = {str(obj.url) for obj in results}
                     wrong = {str(obj.url) for obj in results if obj.component.name != comp_name}
@@ -6997,7 +7082,8 @@ class CheckSearch(Check):
                 )
             else:
                 self.set_feature("search.comp-type")
-        except Exception:
+        except Exception as exc:
+            require_answer(exc)
             self.set_feature("search.comp-type", {"support": "ungraceful"})
 
     def _probe_comptype_optional(self):
@@ -7039,10 +7125,11 @@ class CheckSearch(Check):
                             typed_urls.add(url)
                             if "todo" in kwargs:
                                 typed_todo_urls.add(url)
-                    except Exception:
+                    except Exception as exc:
                         ## A component type the server does not support at all
                         ## (e.g. VJOURNAL on CCS) - just skip it as a reference.
-                        pass
+                        ## Not where it did not answer.
+                        require_answer(exc)
 
             if not bare_urls:
                 self.set_feature(
@@ -7072,7 +7159,8 @@ class CheckSearch(Check):
                         "description": "unexpected results from date-search without comp-type",
                     },
                 )
-        except Exception:
+        except Exception as exc:
+            require_answer(exc)
             self.set_feature("search.comp-type.optional", {"support": "ungraceful"})
 
     def _run_check(self):
@@ -7776,7 +7864,8 @@ class CheckAlarmSearch(Check):
         ## Check that the alarm event was created successfully
         try:
             obj = cal.object_by_uid("csc_event_with_alarm")
-        except Exception:
+        except Exception as exc:
+            require_answer(exc)
             self.set_feature("search.time-range.alarm", False)
             return
 
@@ -8560,10 +8649,10 @@ class CheckDuplicateUID(Check):
 
             try:
                 cal2 = self.second_calendar("csc_duplicate_uid_cal2")
-            except DAVError:
+            except DAVError as e:
                 self.set_feature(
                     "save.duplicate-uid.cross-calendar",
-                    {"support": "unknown", "behaviour": "cannot test, have access to only one calendar"},
+                    {"support": "unknown", "behaviour": no_second_calendar(e)},
                 )
                 return
 
@@ -8715,9 +8804,9 @@ class CheckSyncToken(Check):
         handle such deletes; otherwise 'unknown', the same every run.
         """
         try:
-            own = self.second_calendar(self.OWN_CALENDAR)
-        except (DAVError, AuthorizationError):
-            own = None
+            own, why = self.second_calendar(self.OWN_CALENDAR), None
+        except (DAVError, AuthorizationError) as e:
+            own, why = None, no_second_calendar(e)
         fresh = own is not None and self.checker.features_checked.is_supported("delete-calendar", str) != "unsupported"
         try:
             if fresh or self.expected_features.is_supported("sync-token.deleted-rdate", str) == "full":
@@ -8731,10 +8820,7 @@ class CheckSyncToken(Check):
                     },
                 )
             if own is None:
-                self.set_feature(
-                    "sync-token.deleted-rdate",
-                    {"support": "unknown", "behaviour": "cannot test, have access to only one calendar"},
-                )
+                self.set_feature("sync-token.deleted-rdate", {"support": "unknown", "behaviour": why})
             else:
                 self._check_deleted_rdate(own)
         finally:
@@ -9573,7 +9659,8 @@ class CheckFreeBusyQuery(Check):
             require_answer(e)
             self.set_feature("freebusy-query", {"support": "ungraceful", "behaviour": f"freebusy query failed: {e}"})
         except Exception as e:
-            ## Unexpected error
+            ## Unexpected error, or a lost connection
+            require_answer(e)
             self.set_feature(
                 "freebusy-query",
                 {"support": "broken", "behaviour": f"unexpected error during freebusy query: {e}"},
@@ -9990,6 +10077,7 @@ class CheckSchedulingDetails(Check):
         except NotFoundError:
             self.set_feature("scheduling.mailbox", False)
         except Exception as e:
+            require_answer(e)
             self.set_feature("scheduling.mailbox", {"support": "broken", "behaviour": str(e)})
 
         ## Check calendar-user-address-set
@@ -10014,6 +10102,7 @@ class CheckSchedulingDetails(Check):
             self.set_feature("scheduling.calendar-user-address-set", False)
             self.set_feature("scheduling.calendar-user-address-set.populated", False)
         except Exception as e:
+            require_answer(e)
             self.set_feature(
                 "scheduling.calendar-user-address-set",
                 {"support": "broken", "behaviour": str(e)},
@@ -10084,6 +10173,7 @@ class CheckFreeBusyQueryRFC6638(Check):
             require_answer(e)
             self.set_feature("scheduling.freebusy-query", {"support": "ungraceful", "behaviour": str(e)})
         except Exception as e:
+            require_answer(e)
             self.set_feature("scheduling.freebusy-query", {"support": "broken", "behaviour": str(e)})
 
 
@@ -10246,6 +10336,7 @@ class CheckScheduleTag(Check):
             require_answer(e)
             self.set_feature("scheduling.schedule-tag", {"support": "ungraceful", "behaviour": str(e)})
         except Exception as e:
+            require_answer(e)
             self.set_feature("scheduling.schedule-tag", {"support": "broken", "behaviour": str(e)})
         finally:
             try:
@@ -10368,6 +10459,7 @@ class CheckSchedulingInboxDelivery(Check):
             try:
                 probe_calendar = principal.make_calendar(cal_id=probe_cal_id, name=probe_cal_id)
             except Exception:
+                ## answer-checked: no verdict, the probe falls back to the checker's calendar
                 use_temp_calendar = False
                 probe_calendar = self.checker.calendar
         else:
@@ -10663,11 +10755,15 @@ class CheckMove(Check):
     def _name(url) -> str:
         return str(url).rstrip("/").rsplit("/", 1)[-1]
 
+    ## A request nobody answered - a gateway, an overload, rate limiting, a
+    ## lost connection - raises from here, which ends the check: where the
+    ## object is after such a MOVE says nothing about MOVE.
     def _move(self, source: str, destination: str, **headers: str) -> int:
         try:
-            return self.client.request(source, "MOVE", "", {"Destination": destination, **headers}).status
+            status = self.client.request(source, "MOVE", "", {"Destination": destination, **headers}).status
         except DAVError as e:
             return getattr(require_answer(e), "status", None) or 500
+        return require_answered_status(status, "MOVE")
 
     def _moved(self, cal1, cal2, obj) -> bool:
         """Whether ``obj`` left ``cal1``, or turned up in ``cal2`` under its own
@@ -10686,18 +10782,23 @@ class CheckMove(Check):
         return _holds(calendar, name) or self._get_status(str(calendar.url).rstrip("/") + "/" + name) == 200
 
     def _get_status(self, url: str) -> int | None:
+        """The status a GET of ``url`` answers with, None where it is unknown"""
+        return self._get(url)[0]
+
+    def _get(self, url: str):
+        """(status, body) of a GET of ``url``; the status is None where
+        caldav raised an error that does not carry one"""
         try:
-            return self.client.request(url).status
-        except DAVError:
-            return None
+            response = self.client.request(url)
+        except DAVError as e:
+            status = refusal_status(require_answer(e))
+            return (status if isinstance(status, int) else None), ""
+        return require_answered_status(response.status, "GET"), response.raw or ""
 
     def _uid_at(self, url: str) -> str | None:
         """The UID of the object a GET of ``url`` answers with, None for none"""
-        try:
-            response = self.client.request(url)
-        except DAVError:
-            return None
-        found = re.search(r"^UID:(.*?)\r?$", response.raw or "", re.MULTILINE) if 200 <= response.status < 300 else None
+        status, raw = self._get(url)
+        found = re.search(r"^UID:(.*?)\r?$", raw, re.MULTILINE) if status and 200 <= status < 300 else None
         return found[1].strip() if found else None
 
     def _unknown(self, features, why: str) -> None:
@@ -10708,8 +10809,8 @@ class CheckMove(Check):
         cal1 = self.checker.calendar
         try:
             cal2 = self.second_calendar("csc_move_cal2")
-        except DAVError:
-            self._unknown(self.features_to_be_checked, "cannot test, have access to only one calendar")
+        except DAVError as e:
+            self._unknown(self.features_to_be_checked, no_second_calendar(e))
             return
         made = []
         try:
@@ -10854,7 +10955,8 @@ class CheckTimezone(Check):
                 {"support": "ungraceful", "behaviour": f"Server error when saving event with timezone: {e}"},
             )
         except Exception as e:
-            ## Unexpected error
+            ## Unexpected error, or a lost connection
+            require_answer(e)
             self.set_feature(
                 "save-load.event.timezone",
                 {"support": "broken", "behaviour": f"Unexpected error during timezone test: {e}"},

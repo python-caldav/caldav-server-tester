@@ -148,15 +148,23 @@ CAUGHT = {
     if inspect.isclass(cls) and issubclass(cls, DAVError) and name not in ALWAYS_ANSWERS
 } | {"Exception", "BaseException"}
 
-CLASSIFIERS = {"require_answer", "refusal_status", "graded_refusal", "_deviation_or_outage"}
+CLASSIFIERS = {
+    "require_answer",
+    "unanswered",
+    "refusal_status",
+    "graded_refusal",
+    "_deviation_or_outage",
+    "no_second_calendar",
+}
 
-## Handlers left as they are, by function name, each with the reason.  Kept
-## short: an entry is a place an outage could still become a verdict.
+## A handler that grades nothing, or classifies the error elsewhere, says so
+## and why in a comment starting with this marker, right after its
+## ``except`` line.  It exempts that one handler.
+MARKER = "## answer-checked:"
+
+## Older handlers left as they are, by function name, each with the
+## reason.  Kept short: an entry exempts every handler in the function.
 EXEMPT = {
-    ## The DELETE grading polls and retries; whether an outage there may end
-    ## the check, which every other check depends on, is still open
-    ## (docs/TODO.md).
-    "_probe_delete",
     ## Keeps the last error for an unknown; the verdict comes from a control
     ## creation on a fresh cal_id, which an outage fails too.
     "_probe_free_namespace",
@@ -258,23 +266,40 @@ def _grades(handler) -> bool:
     return False
 
 
+def _functions(node, owner=""):
+    """Every function in ``node``, with its class: (qualified name, function)"""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.ClassDef):
+            yield from _functions(child, child.name)
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield (f"{owner}.{child.name}" if owner else child.name), child
+            yield from _functions(child, owner)
+
+
+def _marked(lines, handler) -> bool:
+    """Whether the comment right after the ``except`` line carries MARKER"""
+    following = lines[handler.lineno : handler.body[0].lineno - 1]
+    return bool(following) and following[0].strip().startswith(MARKER)
+
+
 def _unclassified_handlers():
-    tree = ast.parse(CHECKS.read_text())
+    """Handlers grading a caught error without classifying it - also those
+    catching any ``Exception``, which catches a lost connection too."""
+    source = CHECKS.read_text()
+    lines = source.splitlines()
+    tree = ast.parse(source)
     found = []
-    for func in ast.walk(tree):
-        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for qualname, func in _functions(tree):
         for node in _walk_shallow(func.body):
             if not isinstance(node, ast.ExceptHandler):
                 continue
-            caught = _names(node.type)
-            if not caught & CAUGHT or "Exception" in caught and not caught & (CAUGHT - {"Exception"}):
+            if not _names(node.type) & CAUGHT:
                 continue
             if not _grades(node) or _called(node.body) & CLASSIFIERS:
                 continue
-            if func.name in EXEMPT:
+            if func.name in EXEMPT or _marked(lines, node):
                 continue
-            found.append(f"{CHECKS.name}:{node.lineno} in {func.name}")
+            found.append(f"{CHECKS.name}:{node.lineno} in {qualname}")
     return found
 
 

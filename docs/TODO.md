@@ -179,30 +179,22 @@ feature is reported as unsupported rather than full.
 
 ## Probes that still grade a request nobody answered
 
-(Clean-context review 2026-11-24, filed rather than fixed.)
+(Clean-context review 2026-11-24, filed rather than fixed; mostly fixed
+2026-12-09.)
 
-`require_answer()` and `refusal_status()` keep a gateway error, an overload,
-rate limiting and a stale-session 401 out of the verdicts of every handler
-that catches a caldav error by name; a test in
-`tests/test_no_answer_is_unknown.py` keeps it that way.  Left:
+`require_answer()`, `refusal_status()` and `require_answered_status()` keep
+a gateway error, an overload, rate limiting, a lost connection and a
+stale-session 401 out of the verdicts, also in handlers catching any
+`Exception`; tests in `tests/test_no_answer_is_unknown.py` and
+`tests/test_no_answer_probes.py` keep it that way.  Left:
 
-- Handlers catching only `Exception`, which the test skips: the
-  `get-current-user-principal.has-calendar` probe, the alarm lookup in
-  `CheckAlarmSearch`, `search.comp-type` and `search.comp-type.optional`
-  (the per-type `continue` also drops a type after a 503), and
-  `scheduling.mailbox` / `scheduling.calendar-user-address-set`.
-- The DELETE grading (`_probe_delete` → `_grade_failing_delete`): a DELETE
-  answering 503 until the timeout gives `delete-calendar` False, a 503 and
-  then success `fragile`.  Raising there would end a check every other
-  check depends on, and may leave the probe calendar behind.
-- Statuses that come back as responses rather than errors:
-  `_RawPut._grade`, `grade_move` and `_encode_at_request` grade a returned
-  429/502/503/504 like any other.  So does `CheckMove` outside
-  `grade_move`: `move.overwrite.free-name` is broken on a returned gateway
-  status, `_get_status` reads no answer as "still there", and `_uid_at`
-  reads a failed GET as moved.  Where an outage keeps a second calendar
-  from being made, the sync-token and MOVE probes say "have access to
-  only one calendar"; the verdict (unknown) is right, the text is not.
+- `Check._calendar_is_accessible()` reads any `DAVError`, a 503 included,
+  as "not there".  The polls built on it (`_poll_calendar`, after a
+  MKCALENDAR and after a clean DELETE) can therefore time a settle delay
+  off an outage, and a creation can look like it never materialised.  The
+  DELETE grading has its own lookup now (`_calendar_gone`), which tells
+  them apart.  A tri-state there touches every check that makes a
+  calendar, so it wants a run against the servers before it lands.
 
 ## `save-load.todo` on a server that stores a VTODO nowhere
 
