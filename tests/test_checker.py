@@ -945,6 +945,16 @@ class TestSearchCacheDelay:
 
     @pytest.fixture(autouse=True)
     def _reset_delay(self):
+        from caldav.search import CalDAVSearcher
+
+        from caldav_server_tester.checker import _delayed_search
+
+        ## A test elsewhere that patched the search while the first checker
+        ## wrapped it restores the unwrapped original afterwards, leaving the
+        ## class without the wrapper; say so here rather than through every
+        ## test below.
+        ServerQuirkChecker(self._client())
+        assert CalDAVSearcher.search is _delayed_search, "CalDAVSearcher.search lost its search-cache wrapper"
         ## A frozen clock: no time passes unless a test says so
         with patch("caldav_server_tester.checker.time.monotonic", return_value=1000.0):
             yield

@@ -8253,77 +8253,120 @@ class CheckCaseSensitiveSearch(Check):
 
     RFC4791 section 9.7.5 specifies that i;ascii-casemap MUST be the default collation,
     and section 7.5 says servers are REQUIRED to support i;octet (case-sensitive).
+
+    The PrepareCalendar check created an event with summary "simple event
+    with a start time and an end time" (uid csc_simple_event1), the only
+    fixture with that word.  The probe searches, with each collation, for a
+    word no event has, and for "Simple", "simple" and "SIMPLE".  A server
+    ignoring the text-match (Robur, SOGo) answers with whatever it lists:
+    an answer to the word no event has, or one holding an event without
+    "simple" in its SUMMARY, whatever the case, makes the verdicts of that
+    collation and the ones after it unknown.  So does an exact-case "simple"
+    finding nothing (Bedework, whole-value matching as in Zimbra, a search
+    index not caught up yet), as that has to match under both collations.
     """
 
     depends_on = {CheckSearch}
-    features_to_be_checked = {
-        "search.text.case-sensitive",
-        "search.text.case-insensitive",
-    }
+    SENSITIVE = "search.text.case-sensitive"
+    INSENSITIVE = "search.text.case-insensitive"
+    features_to_be_checked = {SENSITIVE, INSENSITIVE}
+    TEXT = "simple"
+    NO_MATCH = "cscnomatchprobe"
+
+    @staticmethod
+    def _search(cal, text=None, case_sensitive=True):
+        ## post_filter=False to test server-side behaviour
+        searcher = CalDAVSearcher(event=True)
+        if text is not None:
+            searcher.add_property_filter("SUMMARY", text, case_sensitive=case_sensitive)
+        return searcher.search(cal, post_filter=False)
+
+    @classmethod
+    def _uids_without_text(cls, objects):
+        """UIDs of the objects whose SUMMARY lacks the text, in any case"""
+        without = []
+        for o in objects:
+            component = o.icalendar_component
+            if cls.TEXT not in str(component.get("SUMMARY", "")).lower():
+                without.append(str(component.get("UID", "")))
+        return without
+
+    @classmethod
+    def _ignored(cls, answers):
+        """The unknown verdict where one of ``answers`` (search text to the
+        objects found) shows the text-match ignored; None where none does"""
+        for text, objects in answers:
+            wrong = [str(o.icalendar_component.get("UID", "")) for o in objects]
+            if text != cls.NO_MATCH:
+                wrong = cls._uids_without_text(objects)
+            if wrong:
+                return {
+                    "support": "unknown",
+                    "behaviour": f"cannot test, a text-match on SUMMARY is ignored: searching for {text!r} "
+                    f"found {len(wrong)} events without it: {', '.join(sorted(wrong)[:5])}",
+                }
+        return None
+
+    def _finds_nothing(self, listed):
+        if listed is None:
+            seen = "the calendar could not be listed"
+        elif len(self._uids_without_text(listed)) < len(listed):
+            seen = "an unfiltered listing has it"
+        else:
+            seen = "an unfiltered listing does not have it either"
+        return {
+            "support": "unknown",
+            "behaviour": f"cannot test, a text-match on SUMMARY for {self.TEXT!r} finds nothing ({seen})",
+        }
 
     def _run_check(self):
         cal = self.checker.calendar
 
-        ## The PrepareCalendar check created an event with summary
-        ## "simple event with a start time and an end time" (uid csc_simple_event1).
-        ## We search for "Simple" (uppercase S) vs "simple" (lowercase s)
-        ## to test case sensitivity.
-
-        text_search_filters = True
-
-        ## Case-sensitive search (i;octet collation):
-        ## Searching for "Simple" (uppercase S) should NOT match
-        ## "simple event ..." (lowercase s).
-        ## Using post_filter=False to test server-side behaviour.
         try:
-            searcher = CalDAVSearcher(event=True)
-            searcher.add_property_filter("SUMMARY", "Simple", case_sensitive=True)
-            results_sensitive = searcher.search(cal, post_filter=False)
-
-            searcher2 = CalDAVSearcher(event=True)
-            searcher2.add_property_filter("SUMMARY", "simple", case_sensitive=True)
-            results_sensitive_match = searcher2.search(cal, post_filter=False)
-
-            ## "Simple" should not match "simple event ...", but "simple" should
-            self.set_feature(
-                "search.text.case-sensitive", len(results_sensitive) == 0 and len(results_sensitive_match) >= 1
-            )
-
-            ## If more than one result is returned for "Simple" (only one event
-            ## has "simple" in the summary), the server is not properly filtering
-            ## text searches (e.g., robur ignores text filters and returns all
-            ## events).  In that case, case-insensitive tests are meaningless.
-            if len(results_sensitive) > 1:
-                text_search_filters = False
+            listed = self._search(cal)
         except (ReportError, DAVError) as e:
             require_answer(e)
-            self.set_feature(
-                "search.text.case-sensitive",
-                {"support": "ungraceful", "behaviour": f"{type(e).__name__}: {e}"},
-            )
-            text_search_filters = False
+            listed = None
 
-        ## Case-insensitive search (i;ascii-casemap collation):
-        ## Searching for "SIMPLE" should match "simple event ..."
-        ## when case_sensitive=False.
-        ## Skip if text search doesn't filter at all (no point testing
-        ## case sensitivity when the server ignores text filters).
-        if not text_search_filters:
-            self.set_feature("search.text.case-insensitive", False)
+        ## Case-sensitive search (i;octet collation): "Simple" (uppercase S)
+        ## should NOT match "simple event ...", "simple" should.
+        octet_refused = False
+        try:
+            answers = [(text, self._search(cal, text)) for text in (self.NO_MATCH, "Simple", self.TEXT)]
+        except (ReportError, DAVError) as e:
+            require_answer(e)
+            self.set_feature(self.SENSITIVE, {"support": "ungraceful", "behaviour": f"{type(e).__name__}: {e}"})
+            octet_refused = True
+        else:
+            ignored = self._ignored(answers)
+            if ignored:
+                self.set_feature(self.SENSITIVE, ignored)
+                self.set_feature(self.INSENSITIVE, ignored)
+                return
+            results_sensitive, results_sensitive_match = answers[1][1], answers[2][1]
+            if not results_sensitive_match:
+                self.set_feature(self.SENSITIVE, self._finds_nothing(listed))
+                self.set_feature(self.INSENSITIVE, self._finds_nothing(listed))
+                return
+            self.set_feature(self.SENSITIVE, len(results_sensitive) == 0)
+
+        ## Case-insensitive search (i;ascii-casemap collation): "SIMPLE"
+        ## should match "simple event ..." when case_sensitive=False.  With
+        ## i;octet refused, nothing showed yet that "simple" is found at all.
+        texts = [self.NO_MATCH, "SIMPLE"] + ([self.TEXT] if octet_refused else [])
+        try:
+            answers = [(text, self._search(cal, text, case_sensitive=False)) for text in texts]
+        except (ReportError, DAVError) as e:
+            require_answer(e)
+            self.set_feature(self.INSENSITIVE, {"support": "ungraceful", "behaviour": f"{type(e).__name__}: {e}"})
             return
-
-        try:
-            searcher3 = CalDAVSearcher(event=True)
-            searcher3.add_property_filter("SUMMARY", "SIMPLE", case_sensitive=False)
-            results_insensitive = searcher3.search(cal, post_filter=False)
-
-            self.set_feature("search.text.case-insensitive", len(results_insensitive) >= 1)
-        except (ReportError, DAVError) as e:
-            require_answer(e)
-            self.set_feature(
-                "search.text.case-insensitive",
-                {"support": "ungraceful", "behaviour": f"{type(e).__name__}: {e}"},
-            )
+        ignored = self._ignored(answers)
+        if ignored:
+            self.set_feature(self.INSENSITIVE, ignored)
+        elif octet_refused and not answers[2][1]:
+            self.set_feature(self.INSENSITIVE, self._finds_nothing(listed))
+        else:
+            self.set_feature(self.INSENSITIVE, len(answers[1][1]) >= 1)
 
 
 class CheckSubstringSearch(Check):
