@@ -10198,20 +10198,28 @@ class CheckSchedulingInboxDelivery(Check):
         ## Poll for up to 30 seconds before concluding that inbox delivery is unsupported:
         ## some servers (e.g. Davis, DAViCal) deliver scheduling messages asynchronously,
         ## and deleting the probe event before polling would race with that delivery.
-        new_items: set = set()
+        ## Only an item carrying the probe's UID counts, and only that one is
+        ## deleted: a real invitation landing in the same window is the
+        ## user's, and says nothing about the probe's delivery.
+        def _ours(item):
+            try:
+                return probe_uid in str(item.data or "")
+            except Exception:
+                return False
+
+        new_items: list = []
         try:
             for _ in range(30):
-                inbox_after = {item.url for item in inbox.get_items()}
-                new_items = inbox_after - inbox_before
+                new_items = [item for item in inbox.get_items() if item.url not in inbox_before and _ours(item)]
                 if new_items:
                     break
                 time.sleep(1)
             if new_items:
-                ## Clean up the inbox item(s) using the attendee's client
+                ## Clean up the probe's inbox item using the attendee's client
                 attendee_client = attendee_principal.client
-                for url in new_items:
+                for item in new_items:
                     try:
-                        DAVObject(client=attendee_client, url=url).delete()
+                        DAVObject(client=attendee_client, url=item.url).delete()
                     except Exception:
                         pass
                 self.set_feature("scheduling.mailbox.inbox-delivery", True)

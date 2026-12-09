@@ -37,6 +37,7 @@ This release works with caldav 3.7.0: the tester carries the definitions of the 
 ### Fixed
 
 - **`save.etag`**: an ETag sent without its quotes (Robur) is a `quirk`, "unquoted", where the quoted form works in If-Match: caldav after 3.7.0 quotes it (with 3.7.0 a client still sends it bare).  It was graded `broken`, as a malformed etag.
+- The inbox-delivery probe deletes only its own item from the second user's schedule inbox.  It used to delete everything that arrived there while it waited (up to 30 seconds), a real invitation included.
 - A checker calendar left renamed to "csc proppatch probe ..." by an interrupted run gets its own name back; every later run used to restore the probe name instead.
 - **`save-load.event.recurrences.exception`** is graded on a GET of the stored event, not on what a search returned.  Bedework 3.10 and 5 were reported as not storing the exception, while it was only the search that left it out.
 - A probe for a feature the installed caldav does not know no longer aborts the whole run.  The check logs a warning and loses that feature only, and a check reading it gets "unknown"; a check with no other feature is not run.
