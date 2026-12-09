@@ -4,7 +4,7 @@ Contributions are mostly welcome.  If the length of the text scares you, then sk
 
 Creating a check is quite time-consuming, creating one with test code is even harder.  When it comes to the checks, quantity matters - it may be a good thing to have five checks that catch all the nuances around some server behaviour.  In this project AI-contributions are generally accepted, and most of the recent code is AI-generated.  However, it's important with proper QA.  Checks reporting the wrong things or non-deterministic checks may cause me significant costs down the line.
 
-The AI-policy from pycal.org applies to this project - https://pycal.org/ai-policy/ - in particular, transparency about AI-usage is important, and the commit messages should include some information about prompts and model used.  If you use the AI to fix a bug, the most important thing is that you confirm that the fix solves your problem.
+This project overrides the AI-policy from pycal.org (https://pycal.org/ai-policy/), see [AI-POLICY.md](AI-POLICY.md): tag AI-generated work with the model and the prompts.  If you use the AI to fix a bug, the most important thing is that you confirm that the fix solves your problem.
 
 To have prompts recorded automatically when working with Claude Code, run `pre-commit run prepare-ai-repository --hook-stage manual` once per clone (and again after updating the hook).  The files it installs are not tracked.
 
