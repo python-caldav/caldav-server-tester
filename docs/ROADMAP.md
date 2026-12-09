@@ -258,7 +258,7 @@ likely to differ from each other come first.
 |---|---|---|---|---|
 | [ ] | 3.1 RFC 6638 - complete the scheduling probes | Probes for the parts of CalDAV scheduling the six existing check classes do not reach: iTIP REPLY and COUNTER round-trips, `schedule-default-calendar-URL`, the `schedule-*` privileges, and cancellation | 6 | |
 | [ ] wip | 3.2 ETags and conditional requests | Probes for etag stability across reads, etag change on write, weak vs strong etags, `If-None-Match` on GET and on PUT-as-create, and collection etags | 5 | |
-| [ ] | 3.3 RFC 3744 - WebDAV ACL | Probes for `DAV:acl` and `current-user-privilege-set` reporting, and for whether a granted privilege is actually enforced | 5 | |
+| [ ] wip | 3.3 RFC 3744 - WebDAV ACL | Probes for `DAV:acl` and `current-user-privilege-set` reporting, and for whether a granted privilege is actually enforced | 5 | |
 | [ ] | 3.4 draft-pot-caldav-sharing-01 | Probes for calendar sharing: invite, reply, the shared-calendar properties, and what a sharee actually sees | 4 | |
 | [ ] | 3.5 RFC 7986 - new iCalendar properties | Probes for whether `COLOR`, `IMAGE`, `CONFERENCE` and the new parameters survive a save/load round-trip on a VEVENT, with control probes for an `X-` property and an unregistered one; research on what happens to the calendar-level properties (`NAME`, `SOURCE`, `REFRESH-INTERVAL`, `UID`, ...) on the `VCALENDAR` wrapper, and whatever keys that justifies; and the `VCALENDAR`-`UID`-as-identity peculiarity behind caldav `7326ba2`.  Fleshed out below | 3 | |
 | [ ] | 3.6 RFC 7953 - VAVAILABILITY | Probes for storing a `VAVAILABILITY` component and for whether the server honours it in a free-busy query | 3 | |
@@ -279,6 +279,14 @@ tries `If-Match: *` and `If-None-Match: *` on an existing and a missing object,
 which covers `If-None-Match` on PUT-as-create.  Left: whether the etag stays the
 same across reads and changes on a write, `If-None-Match` on GET, and collection
 etags.
+
+**3.3 has its probes (`CheckAcl`, 2026-12-10):** the five ACL properties on a
+calendar of the tool's own, and with a second account the ACL method's grant of
+read access, whether it takes effect, and `read-free-busy` granted alone.  The
+fleet gave both outcomes: CCS, Stalwart and DAViCal honour a grant; sabre/dav,
+Cyrus, SOGo and Zimbra refuse it.  Left: the per-server hints in caldav, and
+the servers without a second account (Bedework, Ox, Xandikos, Radicale and the
+hosted ones) are probed for reading only.
 
 3.3, 3.4 and 3.7 share a risk that 3.1 and 3.2 do not: **they may have no
 positive case to verify against.**  A probe for a feature that none of the 22

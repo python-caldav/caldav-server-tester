@@ -31,6 +31,7 @@ dependencies = [
     "caldav>=3.7.0",
     "click",
     "icalendar",
+    "lxml",
     "pyyaml",
 ]
 
