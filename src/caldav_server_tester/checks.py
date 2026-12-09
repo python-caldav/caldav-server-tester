@@ -1039,18 +1039,23 @@ class CheckMakeDeleteCalendar(Check):
         (Zimbra, OX - see create-calendar.stable-url) keeps at best an alias
         there, so the cal_id answers a different question than the one asked.
 
+        Gone is a 404 or 410, or whatever the server answered a lookup of a
+        calendar that never existed with (Robur: 403).  Any other error, a
+        500 say, does not show the calendar gone.
+
         ``None`` is the answer on a server that auto-creates a calendar on
         access, where every lookup succeeds and "still there" is therefore not
-        an observation, and where the lookup got no answer.  Callers must not
-        read that as "still there" - which is why this returns three values
-        and not two.
+        an observation, where the lookup got no answer, and where it got an
+        error that does not show the calendar gone.  Callers must not read that
+        as "still there" - which is why this returns three values and not two.
         """
         if self.checker.features_checked.is_supported("create-calendar.auto"):
             return None
         try:
             cal.events()
         except (DAVError, OSError) as exc:
-            return None if unanswered(exc) else True
+            answer = refusal_status(exc)
+            return True if answer in (404, 410, getattr(self, "_missing_answer", 404)) else None
         return False
 
     def _run_check(self):
@@ -1284,6 +1289,9 @@ class CheckMakeDeleteCalendar(Check):
                 self.set_feature("create-calendar.auto", {"support": "unknown", "behaviour": f"cannot test ({exc})"})
             else:
                 self.set_feature("create-calendar.auto", False)
+                ## How this server says a calendar is not there, which is what
+                ## shows a deleted one gone (see _calendar_gone)
+                self._missing_answer = refusal_status(exc)
 
         ## Check on "no_default_calendar" flag
         try:
@@ -1869,7 +1877,10 @@ class PrepareCalendar(Check):
             task_with_dtstart.load()
             self.set_feature("save-load.todo")
             self.set_feature("save-load.todo.mixed-calendar")
-        except Exception:
+        except Exception as mixed_exc:
+            ## A save nobody answered says nothing about the mixed calendar,
+            ## but the setup goes on in a calendar of its own all the same
+            mixed = self._mixed_calendar(mixed_exc)
             try:
                 tasklist = self._own_calendar(f"{cal_id}_tasks", Todo)
                 tasklist.todos()
@@ -1893,8 +1904,16 @@ class PrepareCalendar(Check):
 
             task_with_dtstart.load()
             self.set_feature("save-load.todo")
-            self.set_feature("save-load.todo.mixed-calendar", False)
+            self.set_feature("save-load.todo.mixed-calendar", mixed)
         return True
+
+    @staticmethod
+    def _mixed_calendar(exc):
+        """``save-load.*.mixed-calendar`` where saving to the event calendar
+        raised ``exc``: unsupported, or unknown where nobody answered"""
+        if unanswered(exc):
+            return {"support": "unknown", "behaviour": f"cannot test, the save got no answer ({exc})"}
+        return False
 
     def _prepare_journal_calendar(self, cal_id, name, add_if_not_existing):
         """Handle journal calendar setup and save-load.journal / save-load.journal.mixed-calendar features."""
@@ -1909,12 +1928,14 @@ class PrepareCalendar(Check):
             simple_journal.load()
             self.set_feature("save-load.journal")
             self.set_feature("save-load.journal.mixed-calendar")
-        except Exception:
+        except Exception as mixed_exc:
+            mixed = self._mixed_calendar(mixed_exc)
             journallist = None
             try:
                 journallist = self._own_calendar(f"{cal_id}_journals", Journal)
                 journallist.journals()
             except Exception:
+                ## answer-checked: none there yet; making one is graded below
                 try:
                     journallist = self.checker.principal.make_calendar(
                         cal_id=f"{cal_id}_journals",
@@ -1940,7 +1961,7 @@ class PrepareCalendar(Check):
                     )
                     simple_journal.load()
                     self.set_feature("save-load.journal")
-                    self.set_feature("save-load.journal.mixed-calendar", False)
+                    self.set_feature("save-load.journal.mixed-calendar", mixed)
                 except Exception as exc:
                     ## A caldav error or a lost connection is classified; the
                     ## client failing on what came back is graded as before
@@ -5508,8 +5529,13 @@ class CheckDeleteIfMatch(_RawPut, Check):
                 return self._graded(
                     "unknown", f"cannot test, a DELETE with a stale If-Match answered {status}, and a GET got no answer"
                 )
-            if not 200 <= stored < 300:
+            if stored in (404, 410):
                 return self._graded("broken", f"a DELETE with a stale If-Match deleted the object ({status})")
+            if not 200 <= stored < 300:
+                return self._graded(
+                    "unknown",
+                    f"cannot test, a DELETE with a stale If-Match answered {status}, and a GET answered {stored}",
+                )
             return self._graded("ungraceful", f"a DELETE with a stale If-Match answered {status}, but kept the object")
         if status != 412:
             return self._graded("ungraceful", f"a DELETE with a stale If-Match answered {status} rather than 412")

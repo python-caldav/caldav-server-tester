@@ -188,12 +188,13 @@ stale-session 401 out of the verdicts, also in handlers catching any
 `Exception`; tests in `tests/test_no_answer_is_unknown.py` and
 `tests/test_no_answer_probes.py` keep it that way.  Left:
 
-- `Check._calendar_is_accessible()` reads any `DAVError`, a 503 included,
-  as "not there".  The polls built on it (`_poll_calendar`, after a
-  MKCALENDAR and after a clean DELETE) can therefore time a settle delay
-  off an outage, and a creation can look like it never materialised.  The
-  DELETE grading has its own lookup now (`_calendar_gone`), which tells
-  them apart.  A tri-state there touches every check that makes a
+- `Check._calendar_is_accessible()` reads any `DAVError`, a 503 or a 500
+  included, as "not there".  The polls built on it (`_poll_calendar`,
+  after a MKCALENDAR and after a clean DELETE) can therefore time a settle
+  delay off an outage, and a creation can look like it never materialised.
+  The DELETE grading has its own lookup now (`_calendar_gone`), which counts
+  only a 404, a 410 or the server's answer for a calendar that never
+  existed as gone.  The same there touches every check that makes a
   calendar, so it wants a run against the servers before it lands.
 
 ## `save-load.todo` on a server that stores a VTODO nowhere

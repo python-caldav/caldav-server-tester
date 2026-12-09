@@ -154,6 +154,7 @@ CLASSIFIERS = {
     "refusal_status",
     "graded_refusal",
     "_deviation_or_outage",
+    "_mixed_calendar",
     "no_second_calendar",
 }
 
@@ -203,10 +204,19 @@ def _walk_shallow(nodes):
 
 
 def _called(nodes) -> set:
+    """What ``nodes`` call, leaving out nested handlers: a classifier called
+    in one of those classifies its own error, not the outer handler's."""
     called = set()
-    for node in _walk_shallow(nodes):
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
         if isinstance(node, ast.Call):
             called |= _names(node.func)
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.ExceptHandler)
+            ):
+                stack.append(child)
     return called
 
 

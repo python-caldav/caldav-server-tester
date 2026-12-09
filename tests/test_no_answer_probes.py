@@ -648,3 +648,135 @@ def test_a_returned_answer_is_returned(status) -> None:
 def test_no_second_calendar_tells_an_outage_from_a_refusal() -> None:
     assert "only one calendar" in checks_mod.no_second_calendar(DAVError("403 Forbidden"))
     assert "no answer" in checks_mod.no_second_calendar(DAVError("503 Service Unavailable"))
+
+
+## --- the task and journal fixtures in a calendar of their own ---
+
+
+def _fixture_after(component, first_error):
+    """The task or journal fixture setup where the first save, to the event
+    calendar, raises ``first_error`` and the one to a calendar of its own
+    goes through"""
+    checker = _checker()
+    checker.fixture_base_year = 2000
+    check = PrepareCalendar(checker)
+    check.expected_features = checker._client_obj.features
+    add_if_not_existing = Mock(side_effect=[first_error, Mock()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(check, "_own_calendar", Mock(side_effect=NotFoundError("404 Not Found")))
+        if component == "VTODO":
+            check._prepare_task_calendar("csc_cal", "csc", add_if_not_existing)
+        else:
+            check._prepare_journal_calendar("csc_cal", "csc", add_if_not_existing)
+    return checker
+
+
+MIXED = [("VTODO", "save-load.todo"), ("VJOURNAL", "save-load.journal")]
+
+
+@pytest.mark.parametrize(("component", "feature"), MIXED)
+@pytest.mark.parametrize("error", NO_ANSWER, ids=NO_ANSWER_IDS)
+def test_mixed_calendar_without_an_answer_is_unknown(component, feature, error) -> None:
+    """A 503 on the save to the event calendar was read as "not there", so
+    the mixed calendar as unsupported"""
+    checker = _fixture_after(component, error)
+    assert checker.features_checked.is_supported(feature, str) == "full"
+    assert _recorded(checker, f"{feature}.mixed-calendar")["support"] == "unknown"
+
+
+@pytest.mark.parametrize(("component", "feature"), MIXED)
+def test_mixed_calendar_refused_is_still_unsupported(component, feature) -> None:
+    checker = _fixture_after(component, ReportError("403 Forbidden"))
+    assert checker.features_checked.is_supported(f"{feature}.mixed-calendar", str) == "unsupported"
+
+
+## --- delete.if-match, read back with an error ---
+
+
+class _ReadBack(VersionedServer):
+    """Takes a DELETE with a stale If-Match, then answers every GET with ``status``"""
+
+    def __init__(self, status) -> None:
+        super().__init__(delete_if_match="ignored")
+        self.status, self.deleted = status, False
+
+    def delete(self, url, headers=None):
+        response = super().delete(url, headers)
+        self.deleted = self.deleted or 200 <= response.status < 300
+        return response
+
+    def request(self, url, method="GET"):
+        return self._response(self.status) if self.deleted else super().request(url, method)
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_a_delete_if_match_read_back_refused_is_unknown(status) -> None:
+    """Only a 404 or 410 shows the object deleted"""
+    assert _run_delete_if_match(_ReadBack(status))["support"] == "unknown"
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_delete_if_match_read_back_missing_is_broken(status) -> None:
+    assert _run_delete_if_match(_ReadBack(status))["support"] == "broken"
+
+
+## --- a calendar lookup answered with an error after a failing DELETE ---
+
+
+def _lookup_answering(server, error):
+    """Every lookup of a calendar, once a DELETE was tried, raises ``error``"""
+    calendar = server.calendar
+
+    def answering(cal_id=None, name=None):
+        cal = calendar(cal_id=cal_id, name=name)
+        events = cal.events.side_effect
+
+        def lookup(*args, **kwargs):
+            if server.delete_attempts:
+                raise error
+            return events(*args, **kwargs)
+
+        cal.events.side_effect = lookup
+        return cal
+
+    server.calendar = answering
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ReportError("500 Internal Server Error"), AuthorizationError(url=URL, reason="Forbidden")],
+    ids=["500", "403"],
+)
+def test_a_lookup_refused_after_a_failed_delete_is_not_gone(unanswered, error) -> None:
+    """Only the answer a missing calendar gets shows it gone: a refused DELETE
+    was graded as one that took effect (ungraceful)"""
+    server = unanswered(DeleteError("500 Internal Server Error"))
+    _lookup_answering(server, error)
+    assert _delete_verdict(server)["support"] == "unknown"
+
+
+class _ForbiddingServer(FakeServer):
+    """A server answering 403 for a calendar that is not there (Robur)"""
+
+    def calendar(self, cal_id=None, name=None):
+        cal = super().calendar(cal_id=cal_id, name=name)
+        events = cal.events.side_effect
+
+        def lookup(*args, **kwargs):
+            try:
+                return events(*args, **kwargs)
+            except NotFoundError:
+                raise AuthorizationError(url=URL, reason="Forbidden") from None
+
+        cal.events.side_effect = lookup
+        return cal
+
+
+def test_a_403_shows_a_calendar_gone_where_a_missing_one_gets_403(monkeypatch) -> None:
+    server = _ForbiddingServer(errors_but_deletes=True)
+    monkeypatch.setattr(checks_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(checks_mod.DAVObject, "delete", lambda cal: server.delete(cal))
+    check, checker = _delete_check(server)
+    check._probe_make_delete()
+    verdict = checker.features_checked.is_supported("delete-calendar", dict)
+    assert verdict["support"] == "ungraceful"
