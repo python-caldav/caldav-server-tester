@@ -15,6 +15,8 @@ from caldav.lib.error import AuthorizationError, RateLimitError
 from caldav_server_tester.checks import CheckNoUidConflict
 
 BASE = "http://example.com/cal/"
+## The If-None-Match PUT's URL, a uuid after it
+INM_PREFIX = BASE + "csc_no_uid_conflict_inm_"
 CONFLICT = (
     b'<?xml version="1.0" encoding="utf-8"?>\n'
     b'<D:error xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
@@ -234,16 +236,11 @@ def test_href_not_graded_without_the_precondition():
     assert verdict["support"] == "unknown"
 
 
-def test_leftover_second_object_deleted_before_the_first_put():
-    server = UidServer()
-    _run(server)
-    assert server.deleted[0] == BASE + "csc_no_uid_conflict_2.ics"
-
-
-def test_both_objects_deleted_when_the_first_put_fails():
+def test_all_probe_urls_deleted_when_the_first_put_fails():
     server = UidServer(create_status=500)
     _run(server)
     assert {BASE + "csc_no_uid_conflict_1.ics", BASE + "csc_no_uid_conflict_2.ics"} <= set(server.deleted)
+    assert [url for url in server.deleted if url.startswith(INM_PREFIX)]
 
 
 def test_probe_objects_say_which_probe_made_them():
@@ -325,3 +322,91 @@ def test_if_none_match_probe_cleans_up():
     server = UidServer(conflict=exc, inm_conflict=412)
     _run(server)
     assert server.objects == {}
+
+
+class SlowDeleteServer(UidServer):
+    """Robur, now and then: a URL just deleted stays taken for a while, so
+    If-None-Match: * on it is refused with a bare 412 and a GET answers 200."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.ghosts = set()
+
+    def put(self, url, body, headers=None):
+        if url in self.ghosts and "If-None-Match" in (headers or {}):
+            self.headers.append(headers)
+            return self._response(412, b"")
+        return super().put(url, body, headers)
+
+    def request(self, url, method="GET", *args, **kwargs):
+        if url in self.ghosts:
+            return self._response(200, b"")
+        return super().request(url, method, *args, **kwargs)
+
+    def delete(self, url):
+        if url in self.objects:
+            self.ghosts.add(url)
+        return super().delete(url)
+
+
+def test_if_none_match_put_goes_to_a_fresh_url():
+    """Not to the URL the plain PUT just stored at and deleted."""
+    server = UidServer()
+    urls = []
+    put = server.put
+    server.put = lambda url, body, headers=None: urls.append((url, headers or {})) or put(url, body, headers)
+    _run(server)
+    plain = {url for url, headers in urls if "If-None-Match" not in headers}
+    inm = {url for url, headers in urls if "If-None-Match" in headers}
+    assert inm and not inm & plain
+
+
+def test_if_none_match_not_fooled_by_a_slow_delete():
+    """A server storing the duplicate is 'unsupported' with If-None-Match too,
+    even where a just-deleted URL is still taken."""
+    server = SlowDeleteServer(conflict=None)
+    verdict = _run(server, feature="save.no-uid-conflict.if-none-match")
+    assert verdict["support"] == "unsupported"
+
+
+def _inm_urls(server):
+    """The URLs ``server`` got a PUT carrying If-None-Match: * at"""
+    urls = []
+    put = server.put
+
+    def recording_put(url, body, headers=None):
+        if "If-None-Match" in (headers or {}):
+            urls.append(url)
+        return put(url, body, headers)
+
+    server.put = recording_put
+    return urls
+
+
+def test_if_none_match_url_is_new_on_every_run():
+    """Not even a leftover of a run that died half-way can be in the way."""
+    first, second = UidServer(), UidServer()
+    first_urls, second_urls = _inm_urls(first), _inm_urls(second)
+    _run(first)
+    _run(second)
+    assert first_urls and second_urls
+    assert all(url.startswith(INM_PREFIX) for url in first_urls + second_urls)
+    assert not set(first_urls) & set(second_urls)
+
+
+def test_all_probe_urls_deleted():
+    server = UidServer()
+    inm = _inm_urls(server)
+    _run(server)
+    assert {BASE + "csc_no_uid_conflict_1.ics", BASE + "csc_no_uid_conflict_2.ics"} <= set(server.deleted)
+    assert inm and set(inm) <= set(server.deleted)
+    assert server.objects == {}
+
+
+def test_leftover_object_deleted_before_the_first_put():
+    server = UidServer()
+    put = server.put
+    first_put = []
+    server.put = lambda url, body, headers=None: first_put.append(list(server.deleted)) or put(url, body, headers)
+    _run(server)
+    assert BASE + "csc_no_uid_conflict_2.ics" in first_put[0]

@@ -5386,7 +5386,10 @@ class CheckNoUidConflict(_RawPut, Check):
     The parent is graded by a plain PUT, save.no-uid-conflict.if-none-match
     by one carrying If-None-Match: *, as save(no_overwrite=True) sends it
     where save.if-none-match holds (Bedework answers that with a bare 412,
-    a plain PUT with 403 and the precondition).
+    a plain PUT with 403 and the precondition).  That PUT goes to a URL
+    no run used before: the plain one's was just deleted, and a server that
+    is slow to delete (Robur, now and then) refuses If-None-Match: * there
+    with a bare 412.
     save.no-uid-conflict.href-given says whether the precondition names the
     object holding the UID.
     """
@@ -5398,12 +5401,16 @@ class CheckNoUidConflict(_RawPut, Check):
     HREF = "save.no-uid-conflict.href-given"
     features_to_be_checked = {FEATURE, IF_NONE_MATCH, HREF}
     UID = "csc_no_uid_conflict"
+    ## The object holding the UID and the plain PUT's; the If-None-Match one's
+    ## gets a uuid after INM_NAME
     NAMES = ("csc_no_uid_conflict_1", "csc_no_uid_conflict_2")
+    INM_NAME = "csc_no_uid_conflict_inm_"
     ## The statuses RFC 4918 section 16 gives a failed precondition
     RFC_REFUSALS = frozenset({403, 409})
 
     def _run_check(self) -> None:
         first, second = map(self._url, self.NAMES)
+        inm = self._url(self.INM_NAME + uuid.uuid4().hex)
         ## A run that died half-way may have left the second object behind.
         self._delete(second)
         try:
@@ -5417,11 +5424,11 @@ class CheckNoUidConflict(_RawPut, Check):
             ## header.  Elsewhere the library never sends it, and the child is left to
             ## say what the parent says.
             if self.checker._features_checked.is_supported("save.if-none-match", str) in ("full", "quirk"):
-                self.set_feature(self.IF_NONE_MATCH, self._probe(second, "*", hrefs))
+                self.set_feature(self.IF_NONE_MATCH, self._probe(inm, "*", hrefs))
             ## Explicitly unknown without a precondition: the parent's grade says nothing about it
             self.set_feature(self.HREF, ("full" if all(hrefs) else "unsupported") if hrefs else None)
         finally:
-            for url in (first, second):
+            for url in (first, second, inm):
                 self._delete(url)
 
     def _probe(self, url, if_none_match, hrefs):
