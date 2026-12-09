@@ -209,7 +209,7 @@ class TestCheckMakeDeleteCalendar:
             calls.append((cal_id, name))
 
             # First call: checking if "this_should_not_exist" auto-creates
-            if cal_id == "this_should_not_exist":
+            if cal_id == CheckMakeDeleteCalendar.AUTO_CREATE_CAL_ID:
                 # Auto-creation: returns a calendar even though it "shouldn't exist"
                 return mock_auto_calendar
 
@@ -279,7 +279,7 @@ class TestCheckMakeDeleteCalendar:
         def calendar_side_effect(cal_id=None, name=None):
             call_count[0] += 1
             # Initial cleanup attempt - calendar doesn't exist
-            if call_count[0] == 1 and cal_id == "this_should_not_exist":
+            if call_count[0] == 1 and cal_id == CheckMakeDeleteCalendar.AUTO_CREATE_CAL_ID:
                 raise NotFoundError("Not found")
             # Lookup by name (for displayname test) - should find it
             if name == "Yep" and cal_id == "caldav-server-checker-mkdel-test":
@@ -327,7 +327,7 @@ class TestCheckMakeDeleteCalendar:
         def calendar_side_effect(cal_id=None, name=None):
             call_count[0] += 1
             # Auto-create probe: server answers 500 (a generic DAVError)
-            if call_count[0] == 1 and cal_id == "this_should_not_exist":
+            if call_count[0] == 1 and cal_id == CheckMakeDeleteCalendar.AUTO_CREATE_CAL_ID:
                 raise DAVError("500 Internal Server Error")
             if name == "Yep" and cal_id == "caldav-server-checker-mkdel-test":
                 mock_cal = Mock()
@@ -628,7 +628,7 @@ class TestCheckMakeDeleteCalendar:
         def calendar_lookup(cal_id=None, name=None):
             call_count[0] += 1
             # Initial cleanup - doesn't exist
-            if call_count[0] == 1 and cal_id == "this_should_not_exist":
+            if call_count[0] == 1 and cal_id == CheckMakeDeleteCalendar.AUTO_CREATE_CAL_ID:
                 raise NotFoundError("Not found")
             # After deletion, calendar not found
             if deleted_count[0] > 0 and cal_id == "caldav-server-checker-mkdel-test":
@@ -681,7 +681,7 @@ class TestCheckMakeDeleteCalendar:
         def calendar_lookup(cal_id=None, name=None):
             call_count[0] += 1
             # Initial cleanup
-            if call_count[0] == 1 and cal_id == "this_should_not_exist":
+            if call_count[0] == 1 and cal_id == CheckMakeDeleteCalendar.AUTO_CREATE_CAL_ID:
                 raise NotFoundError("Not found")
             # After deletion
             if deleted_count[0] > 0 and cal_id == "caldav-server-checker-mkdel-test":
@@ -1788,6 +1788,17 @@ class TestLeftoverCalendarEvidence:
         return checker, checker.principal
 
     @staticmethod
+    def _at(cal: Mock):
+        """``cal`` at every cal_id but the one the auto-creation probe looks at."""
+        absent = Mock()
+        absent.events.side_effect = NotFoundError("Node could not be found")
+
+        def calendar(cal_id=None, **kwargs):
+            return absent if cal_id == CheckMakeDeleteCalendar.AUTO_CREATE_CAL_ID else cal
+
+        return calendar
+
+    @staticmethod
     def _never_materialises(preexisting: bool) -> Mock:
         """A calendar that answers only until the probe wipes it."""
         state = {"wiped": not preexisting}
@@ -1809,7 +1820,7 @@ class TestLeftoverCalendarEvidence:
         monkeypatch.setattr(checks_mod.time, "sleep", lambda _s: None)
 
         cal = self._never_materialises(preexisting=True)
-        principal.calendar.return_value = cal
+        principal.calendar.side_effect = self._at(cal)
         principal.make_calendar.return_value = cal
         principal.calendars.return_value = [cal]
 
@@ -1834,7 +1845,7 @@ class TestLeftoverCalendarEvidence:
         monkeypatch.setattr(checks_mod.time, "sleep", lambda _s: None)
 
         cal = self._never_materialises(preexisting=False)
-        principal.calendar.return_value = cal
+        principal.calendar.side_effect = self._at(cal)
         principal.make_calendar.return_value = cal
         principal.calendars.return_value = [cal]
 
@@ -1852,7 +1863,7 @@ class TestLeftoverCalendarEvidence:
 
         cal = Mock()
         cal.events.return_value = []
-        principal.calendar.return_value = cal
+        principal.calendar.side_effect = self._at(cal)
         principal.make_calendar.return_value = cal
         principal.calendars.return_value = [cal]
 

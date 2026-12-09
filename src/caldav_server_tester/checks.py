@@ -801,6 +801,10 @@ class CheckMakeDeleteCalendar(Check):
     ## The cal_id the make/delete probe uses.  Prefixed so the cleanup sweep
     ## recognises it (see checker.PROBE_CALENDAR_PREFIXES).
     MKDEL_CAL_ID = "caldav-server-checker-mkdel-test"
+    ## The cal_id looked at to see whether a server makes a calendar on
+    ## access.  Where it does, the calendar is deleted again; prefixed for the
+    ## sweep, should that fail.
+    AUTO_CREATE_CAL_ID = "caldav-server-checker-auto-create-test"
 
     @staticmethod
     def _with_empty_207(behaviour, empty_207) -> str:
@@ -1223,11 +1227,30 @@ class CheckMakeDeleteCalendar(Check):
                 if attempt + 1 < self.RETRY_ATTEMPTS:
                     time.sleep(1)
 
+    def _remove_auto_created(self, cal) -> None:
+        """Delete the calendar the create-calendar.auto lookup made, if it
+        provably is that: listed under the probe's own cal_id, and empty.
+
+        A server could as well map an unknown path onto a calendar that
+        exists - one of the user's - and the lookup alone cannot tell the
+        two apart.  Where in doubt it stays; its cal_id is in the sweep.
+        """
+        try:
+            listed = any(
+                unquote(urlsplit(str(other.url)).path).rstrip("/").rsplit("/", 1)[-1] == self.AUTO_CREATE_CAL_ID
+                for other in self.checker.principal.calendars()
+            )
+            if listed and not list(cal.get_objects()):
+                cal.delete()
+        except Exception:
+            pass
+
     def _probe_make_delete(self):
         try:
-            cal = self.checker.principal.calendar(cal_id="this_should_not_exist")
+            cal = self.checker.principal.calendar(cal_id=self.AUTO_CREATE_CAL_ID)
             cal.events()
             self.set_feature("create-calendar.auto")
+            self._remove_auto_created(cal)
         except DAVError as exc:
             ## Any DAV-level error (404 NotFound, 403 robur, ReportError, or the
             ## 500 some servers return) just means the non-existent calendar was
