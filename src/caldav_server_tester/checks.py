@@ -6873,12 +6873,23 @@ class CheckCancelledRecurrenceException(Check):
 
 
 class CheckSearch(Check):
+    """The time-range, category, comp-type and combined searches.
+
+    Like the other search probes, every search passes
+    ``compatibility_workarounds=False`` as well as ``post_filter=False``:
+    during a run the client's profile is what the probes found so far, and
+    caldav rewrites a query where that profile says the server needs help
+    (a 1970-2126 time range for a sliding window, the text filters taken
+    out and applied client-side where search.combined-is-logical-and is not
+    known to work), some of it whatever post_filter says.  The probe would
+    then measure caldav, not the server.
+    """
+
     depends_on = {PrepareCalendar}
     features_to_be_checked = {
         "search.time-range.event",
         "search.time-range.event.old-dates",
         "search.text.category",
-        "search.text.uid",
         "search.time-range.todo",
         "search.time-range.todo.old-dates",
         "search.comp-type",
@@ -6889,33 +6900,15 @@ class CheckSearch(Check):
         "search.unlimited-time-range",
     }  ## TODO: we can do so much better than this
 
-    def _probe_text_uid(self):
-        """search.text.uid: does a calendar-query with a UID filter answer
-        the one object with that UID?
-
-        iCloud answers any UID filter with 412 (caldav issue 783); a server
-        ignoring the filter returns the whole calendar.  Uses the fixture
-        event csc_event_with_categories, which no other UID contains.
-        """
-        uid = "csc_event_with_categories"
+    @staticmethod
+    def _fixture_listed(cal, uid) -> bool:
+        """Whether an unfiltered search of the events finds the fixture"""
         try:
-            events = self.checker.calendar.search(uid=uid, event=True, post_filter=False)
+            objects = cal.search(event=True, post_filter=False, compatibility_workarounds=False)
         except (ReportError, AuthorizationError, DAVError) as exc:
             require_answer(exc)
-            self.set_feature("search.text.uid", "ungraceful")
-            return
-        if len(events) == 1 and str(events[0].icalendar_component.get("UID")) == uid:
-            self.set_feature("search.text.uid", True)
-        elif len(events) > 1:
-            self.set_feature(
-                "search.text.uid",
-                {"support": "unsupported", "behaviour": "objects not matching the UID come back"},
-            )
-        else:
-            self.set_feature(
-                "search.text.uid",
-                {"support": "broken", "behaviour": "the object is not found by its UID"},
-            )
+            return False
+        return any(str(o.icalendar_component.get("UID", "")) == uid for o in objects)
 
     def _check_time_range_with_recent_data(self, cal, tasklist):
         """Test time-range searches using temporary near-future objects.
@@ -6948,6 +6941,7 @@ class CheckSearch(Check):
                 end=datetime(day_after.year, day_after.month, day_after.day, 0, 0, 0, tzinfo=utc),
                 event=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             self.set_feature("search.time-range.event", len(events) >= 1)
         except (AuthorizationError, DAVError) as exc:
@@ -6975,6 +6969,7 @@ class CheckSearch(Check):
                 todo=True,
                 include_completed=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             self.set_feature("search.time-range.todo", len(tasks) >= 1)
         except (AuthorizationError, DAVError) as exc:
@@ -7153,7 +7148,9 @@ class CheckSearch(Check):
                     {"journal": True},
                 ):
                     try:
-                        for obj in _filter_fixture_window(c.search(post_filter=False, **kwargs), base):
+                        for obj in _filter_fixture_window(
+                            c.search(post_filter=False, compatibility_workarounds=False, **kwargs), base
+                        ):
                             url = str(obj.url)
                             typed_urls.add(url)
                             if "todo" in kwargs:
@@ -7232,6 +7229,7 @@ class CheckSearch(Check):
                 end=datetime(2000, 1, 2, tzinfo=utc),
                 event=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             old_event_ok = _found(events, OLDDATE_EVENT_UID) and not _found(events, "csc_simple_event1")
             self.set_feature("search.time-range.event.old-dates", old_event_ok)
@@ -7250,6 +7248,7 @@ class CheckSearch(Check):
                     todo=True,
                     include_completed=True,
                     post_filter=False,
+                    compatibility_workarounds=False,
                 )
                 old_todo_ok = _found(tasks, OLDDATE_TASK_UID) and not _found(tasks, "csc_simple_task3")
                 self.set_feature("search.time-range.todo.old-dates", old_todo_ok)
@@ -7259,12 +7258,22 @@ class CheckSearch(Check):
 
         ## search.text.category
         try:
-            events = cal.search(category="hands", event=True, post_filter=False)
-            self.set_feature("search.text.category", len(events) == 1)
+            events = cal.search(category="hands", event=True, post_filter=False, compatibility_workarounds=False)
+            ## Untimed: without caldav's 1970-2126 range, a server whose
+            ## search window hides the fixture answers nothing either way
+            if events or self._fixture_listed(cal, "csc_event_with_categories"):
+                self.set_feature("search.text.category", len(events) == 1)
+            else:
+                self.set_feature(
+                    "search.text.category",
+                    {
+                        "support": "unknown",
+                        "behaviour": "cannot test, a category search found nothing, nor does a listing",
+                    },
+                )
         except (ReportError, AuthorizationError, DAVError) as exc:
             require_answer(exc)
             self.set_feature("search.text.category", "ungraceful")
-        self._probe_text_uid()
         ## search.combined - category "hands" AND a time-range.  Uses the
         ## in-window "hands" fixture (csc_event_with_categories, <base>-01-07), so
         ## it works regardless of old-date support; only category search is needed.
@@ -7276,6 +7285,7 @@ class CheckSearch(Check):
                     start=datetime(base, 1, 1, 11, 0, 0),
                     end=datetime(base, 1, 13, 14, 0, 0),
                     post_filter=False,
+                    compatibility_workarounds=False,
                 )
                 events2 = cal.search(
                     category="hands",
@@ -7283,6 +7293,7 @@ class CheckSearch(Check):
                     start=datetime(base, 1, 1, 9, 0, 0),
                     end=datetime(base, 1, 6, 14, 0, 0),
                     post_filter=False,
+                    compatibility_workarounds=False,
                 )
                 self.set_feature("search.combined-is-logical-and", len(events1) == 1 and len(events2) == 0)
             except (AuthorizationError, DAVError) as exc:
@@ -7494,6 +7505,28 @@ class CheckIsNotDefined(Check):
         "search.is-not-defined.dtend",
     }
 
+    ## An empty answer to a search without a time range: on a server whose
+    ## search window hides the fixtures, without caldav's 1970-2126 range
+    ## added,
+    ## it says nothing about the filter where an unfiltered listing does
+    ## not have the events the search should find either.
+    EMPTY = {"support": "unknown", "behaviour": "cannot test, the search found nothing, nor does a listing"}
+    _listing = None
+
+    def _listed(self, cal):
+        """The UIDs of the events an unfiltered search finds, asked once"""
+        if self._listing is None:
+            self._listing = set()
+            try:
+                for e in cal.search(event=True, post_filter=False, compatibility_workarounds=False):
+                    try:
+                        self._listing.add(str(e.component.get("uid", "")))
+                    except Exception:
+                        pass
+            except (ReportError, AuthorizationError, DAVError) as exc:
+                require_answer(exc)
+        return self._listing
+
     def _run_check(self):
         cal = self.checker.calendar
 
@@ -7501,7 +7534,7 @@ class CheckIsNotDefined(Check):
         ## other events don't.  no_category=True should exclude it.
         category_works = None
         try:
-            events_no_cat = cal.search(event=True, no_category=True, post_filter=False)
+            events_no_cat = cal.search(event=True, no_category=True, post_filter=False, compatibility_workarounds=False)
             uids = set()
             for e in events_no_cat:
                 try:
@@ -7509,7 +7542,9 @@ class CheckIsNotDefined(Check):
                 except Exception:
                     pass
             has_cat_event = "csc_event_with_categories" in uids
-            if not has_cat_event and len(events_no_cat) >= 1:
+            if not events_no_cat and not (self._listed(cal) - {"csc_event_with_categories"}):
+                category_works = "unknown"
+            elif not has_cat_event and len(events_no_cat) >= 1:
                 category_works = True
             else:
                 category_works = False
@@ -7520,6 +7555,8 @@ class CheckIsNotDefined(Check):
         ## Set the category-specific sub-feature
         if category_works == "ungraceful":
             self.set_feature("search.is-not-defined.category", "ungraceful")
+        elif category_works == "unknown":
+            self.set_feature("search.is-not-defined.category", self.EMPTY)
         elif category_works is True:
             self.set_feature("search.is-not-defined.category")
         else:
@@ -7529,7 +7566,7 @@ class CheckIsNotDefined(Check):
         ## other events don't.  no_class=True should exclude it.
         class_works = None
         try:
-            events_no_class = cal.search(event=True, no_class=True, post_filter=False)
+            events_no_class = cal.search(event=True, no_class=True, post_filter=False, compatibility_workarounds=False)
             class_uids = set()
             for e in events_no_class:
                 try:
@@ -7537,7 +7574,9 @@ class CheckIsNotDefined(Check):
                 except Exception:
                     pass
             has_class_event = "csc_event_with_class" in class_uids
-            if not has_class_event and len(events_no_class) >= 1:
+            if not events_no_class and not (self._listed(cal) - {"csc_event_with_class"}):
+                class_works = "unknown"
+            elif not has_class_event and len(events_no_class) >= 1:
                 class_works = True
             else:
                 class_works = False
@@ -7548,6 +7587,8 @@ class CheckIsNotDefined(Check):
         ## Set the class-specific sub-feature
         if class_works == "ungraceful":
             self.set_feature("search.is-not-defined.class", "ungraceful")
+        elif class_works == "unknown":
+            self.set_feature("search.is-not-defined.class", self.EMPTY)
         elif class_works is True:
             self.set_feature("search.is-not-defined.class")
         else:
@@ -7558,7 +7599,7 @@ class CheckIsNotDefined(Check):
         ## no_dtend=True should include duration events and exclude dtend events.
         dtend_works = None
         try:
-            events_no_dtend = cal.search(event=True, no_dtend=True, post_filter=False)
+            events_no_dtend = cal.search(event=True, no_dtend=True, post_filter=False, compatibility_workarounds=False)
             dtend_uids = set()
             for e in events_no_dtend:
                 try:
@@ -7567,7 +7608,9 @@ class CheckIsNotDefined(Check):
                     pass
             has_dtend_event = "csc_simple_event1" in dtend_uids
             has_no_dtend_event = "csc_event_with_duration" in dtend_uids
-            if not has_dtend_event and has_no_dtend_event:
+            if not events_no_dtend and "csc_event_with_duration" not in self._listed(cal):
+                dtend_works = "unknown"
+            elif not has_dtend_event and has_no_dtend_event:
                 dtend_works = True
             else:
                 dtend_works = False
@@ -7578,6 +7621,8 @@ class CheckIsNotDefined(Check):
         ## Set the dtend-specific sub-feature
         if dtend_works == "ungraceful":
             self.set_feature("search.is-not-defined.dtend", "ungraceful")
+        elif dtend_works == "unknown":
+            self.set_feature("search.is-not-defined.dtend", self.EMPTY)
         elif dtend_works is True:
             self.set_feature("search.is-not-defined.dtend")
         else:
@@ -7589,7 +7634,15 @@ class CheckIsNotDefined(Check):
             "class": class_works,
             "dtend": dtend_works,
         }
-        if all(v == "ungraceful" for v in results.values()):
+        if all(v == "unknown" for v in results.values()):
+            self.set_feature("search.is-not-defined", self.EMPTY)
+        elif any(v == "unknown" for v in results.values()) and all(v in (True, "unknown") for v in results.values()):
+            untested = [k for k, v in results.items() if v == "unknown"]
+            self.set_feature(
+                "search.is-not-defined",
+                {"support": "unknown", "behaviour": f"cannot test for {', '.join(untested)}: the search found nothing"},
+            )
+        elif all(v == "ungraceful" for v in results.values()):
             self.set_feature("search.is-not-defined", "ungraceful")
         elif all(v is True for v in results.values()):
             self.set_feature("search.is-not-defined")
@@ -7912,6 +7965,7 @@ class CheckAlarmSearch(Check):
                 alarm_start=datetime(base, 1, 10, 7, 40, tzinfo=utc),
                 alarm_end=datetime(base, 1, 10, 7, 55, tzinfo=utc),
                 post_filter=False,
+                compatibility_workarounds=False,
             )
         except (AuthorizationError, DAVError) as exc:
             require_answer(exc)
@@ -7929,6 +7983,7 @@ class CheckAlarmSearch(Check):
                 alarm_start=datetime(base, 1, 10, 8, 0, tzinfo=utc),
                 alarm_end=datetime(base, 1, 10, 8, 15, tzinfo=utc),
                 post_filter=False,
+                compatibility_workarounds=False,
             )
         except (AuthorizationError, DAVError) as exc:
             require_answer(exc)
@@ -7936,6 +7991,15 @@ class CheckAlarmSearch(Check):
             return
 
         self.set_feature("search.time-range.alarm", len(events) == 0)
+
+
+def caldav_sends_pending_filter(check) -> bool:
+    """Whether caldav's search for pending tasks sends a filter on
+    completion to the server, as decided in its CalDAVSearcher from the
+    features found so far: only where text search and combined filters
+    work.  Otherwise it asks for every task and leaves the rest to its
+    client-side filter."""
+    return check.feature_checked("search.text") and check.feature_checked("search.combined-is-logical-and")
 
 
 class CheckRecurrenceSearch(Check):
@@ -7964,6 +8028,7 @@ class CheckRecurrenceSearch(Check):
                 end=datetime(base, 1, 13, tzinfo=utc),
                 event=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
         except (AuthorizationError, DAVError) as exc:
             ## The server rejected the range outright (e.g. CCS, which enforces a
@@ -7996,6 +8061,7 @@ class CheckRecurrenceSearch(Check):
                     todo=True,
                     include_completed=True,
                     post_filter=False,
+                    compatibility_workarounds=False,
                 )
                 todo_testable = len(todos) == 1
             except (AuthorizationError, DAVError):
@@ -8012,6 +8078,7 @@ class CheckRecurrenceSearch(Check):
             end=datetime(base, 2, 13, tzinfo=utc),
             event=True,
             post_filter=False,
+            compatibility_workarounds=False,
         )
         implicit_datetime = len(events) == 1
         ## Also check all-day (VALUE=DATE) recurring events: the monthly all-day
@@ -8024,6 +8091,7 @@ class CheckRecurrenceSearch(Check):
                 end=datetime(base, 3, 2, tzinfo=utc),
                 event=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             implicit_allday = len(allday_events) == 1
             allday_raised = False
@@ -8057,16 +8125,34 @@ class CheckRecurrenceSearch(Check):
                 todo=True,
                 include_completed=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             self.set_feature("search.recurrences.includes-implicit.todo", len(todos1) == 1)
             if todos1:
-                todos2 = tl.search(
-                    start=datetime(base, 2, 12, tzinfo=utc),
-                    end=datetime(base, 2, 13, tzinfo=utc),
-                    todo=True,
-                    post_filter=False,
-                )
-                self.set_feature("search.recurrences.includes-implicit.todo.pending", len(todos2) == 1)
+                ## With the workarounds on, unlike the searches around it:
+                ## the pending filter is caldav's own construction, three
+                ## queries with ignore_completed filters, and without the
+                ## workarounds nothing filters on completion.  caldav sends
+                ## those only where the features below are supported; with
+                ## post_filter=False it otherwise sends no pending filter at
+                ## all, and the answer would say nothing about the server.
+                if not caldav_sends_pending_filter(self):
+                    self.set_feature(
+                        "search.recurrences.includes-implicit.todo.pending",
+                        {
+                            "support": "unknown",
+                            "behaviour": "cannot test, caldav sends no pending filter here "
+                            "(search.text or search.combined-is-logical-and not supported)",
+                        },
+                    )
+                else:
+                    todos2 = tl.search(
+                        start=datetime(base, 2, 12, tzinfo=utc),
+                        end=datetime(base, 2, 13, tzinfo=utc),
+                        todo=True,
+                        post_filter=False,
+                    )
+                    self.set_feature("search.recurrences.includes-implicit.todo.pending", len(todos2) == 1)
             else:
                 self.set_feature("search.recurrences.includes-implicit.todo.pending", False)
         else:
@@ -8082,6 +8168,7 @@ class CheckRecurrenceSearch(Check):
             end=datetime(base, 2, 13, 13, tzinfo=utc),
             event=True,
             post_filter=False,
+            compatibility_workarounds=False,
         )
         if len(exception) != 1:
             ## Can't reliably check expansion/exception features.  The
@@ -8113,6 +8200,7 @@ class CheckRecurrenceSearch(Check):
                 end=datetime(base + 45, 3, 13, tzinfo=utc),
                 event=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             self.set_feature("search.recurrences.includes-implicit.infinite-scope", len(far_future_recurrence) == 1)
         except (AuthorizationError, DAVError) as exc:
@@ -8126,6 +8214,7 @@ class CheckRecurrenceSearch(Check):
             event=True,
             server_expand=True,
             post_filter=False,
+            compatibility_workarounds=False,
         )
         ## Graded once, further down: set_feature() compares against the
         ## expected profile on every call, so a "full" later turned "quirk"
@@ -8148,6 +8237,7 @@ class CheckRecurrenceSearch(Check):
                     todo=True,
                     server_expand=True,
                     post_filter=False,
+                    compatibility_workarounds=False,
                 )
                 self.set_feature(
                     "search.recurrences.expanded.todo",
@@ -8162,6 +8252,7 @@ class CheckRecurrenceSearch(Check):
                 event=True,
                 server_expand=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             self.set_feature(
                 "search.recurrences.expanded.exception",
@@ -8187,6 +8278,7 @@ class CheckRecurrenceSearch(Check):
                     event=True,
                     server_expand=True,
                     post_filter=False,
+                    compatibility_workarounds=False,
                 )
                 seq_ok = (
                     len(seq_exception) == 1
@@ -8222,6 +8314,7 @@ class CheckRecurrenceSearch(Check):
                         event=True,
                         server_expand=True,
                         post_filter=False,
+                        compatibility_workarounds=False,
                     )
                 except (AuthorizationError, DAVError):
                     pass
@@ -8234,6 +8327,7 @@ class CheckRecurrenceSearch(Check):
                 event=True,
                 server_expand=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             if len(multi) == 2:
                 initial = next(
@@ -8245,6 +8339,166 @@ class CheckRecurrenceSearch(Check):
                     expanded["behaviour"] = "; ".join(filter(None, (expanded.get("behaviour"), note)))
         finally:
             self.set_feature("search.recurrences.expanded.event", expanded)
+
+
+class CheckTextSearch(Check):
+    """
+    Checks whether a text-match on SUMMARY (``search.text``) and one on UID
+    (``search.text.uid``) filter what a calendar-query finds.
+
+    The probe stores an event whose SUMMARY is one word found in no other
+    summary, so a server matching whole values only (Zimbra) or whole words
+    (Stalwart) finds it too: substring matching is search.text.substring.
+    It searches SUMMARY for that word and for a control word no event has,
+    then UID for the event's UID and for a control UID.  The word has to
+    find just the event, the control nothing.  A server ignoring the
+    text-match answers both with whatever it lists (OX, SOGo on SUMMARY,
+    Robur): ``unsupported`` where the control finds the probe event or the
+    same events as the word.  Any other wrong answer is ``broken``, as is
+    one finding nothing (Bedework) while an unfiltered listing has the
+    event.  iCloud refuses any UID filter (caldav
+    issue 783).  The default collation, i;ascii-casemap, on SUMMARY, which
+    every server has to support; which collations work is search.text.case-*.
+    The UID search sends i;octet, as caldav's lookup by UID does.
+
+    Every search goes out with ``compatibility_workarounds=False`` and
+    ``post_filter=False``: caldav took the text-match out of the query on OX
+    and filtered the answer itself, and a "full" was recorded for a server
+    that never filtered (see CheckSearch).
+    """
+
+    depends_on = {PrepareCalendar}
+    TEXT_FEATURE = "search.text"
+    UID_FEATURE = "search.text.uid"
+    features_to_be_checked = {TEXT_FEATURE, UID_FEATURE}
+    TARGET = "csc_textsearch_probe"
+    WORD = "csctextsearchprobe"
+    ## Sharing nothing with the probe word and UID, so a server matching
+    ## prefixes or fragments does not find the probe event with them
+    CONTROL_WORD = "zqvkwxmjcontrol"
+    CONTROL_UID = "csc_zqvkwxmj_control"
+    INDEX_WAITS = (1, 2, 4)
+
+    def _found(self, prop=None, value=None):
+        """The UIDs of the events a search finds; unfiltered with no ``prop``"""
+        searcher = CalDAVSearcher(event=True)
+        if prop is not None:
+            searcher.add_property_filter(prop, value, case_sensitive=prop == "UID")
+        objects = searcher.search(self.checker.calendar, post_filter=False, compatibility_workarounds=False)
+        return {str(o.icalendar_component.get("UID", "")) for o in objects}
+
+    def _run_check(self):
+        start = datetime.now(tz=utc).replace(microsecond=0) + timedelta(days=1)
+        try:
+            event = self.checker.calendar.add_event(
+                uid=self.TARGET, summary=self.WORD, dtstart=start, dtend=start + timedelta(hours=1)
+            )
+        except (DAVError, AuthorizationError) as e:
+            require_answer(e)
+            for feature in self.features_to_be_checked:
+                self.set_feature(
+                    feature,
+                    {
+                        "support": "unknown",
+                        "behaviour": f"cannot test, the probe event could not be stored: {type(e).__name__}: {e}",
+                    },
+                )
+            return
+        try:
+            self._grade(self.TEXT_FEATURE, "SUMMARY", self.WORD, self.CONTROL_WORD)
+            self._grade(self.UID_FEATURE, "UID", self.TARGET, self.CONTROL_UID)
+        finally:
+            try:
+                event.delete()
+            except (DAVError, AuthorizationError):
+                logging.warning("%s: could not delete the probe event %s", self.TEXT_FEATURE, self.TARGET)
+
+    def _grade(self, feature, prop, value, control):
+        try:
+            found = self._found(prop, value)
+            ## Stalwart indexes a new object for text search a moment after
+            ## storing it: the probe event is missing for a second or so
+            for wait in self.INDEX_WAITS:
+                if found:
+                    break
+                time.sleep(wait)
+                found = self._found(prop, value)
+            controlled = self._found(prop, control)
+        except (ReportError, AuthorizationError, DAVError) as e:
+            require_answer(e)
+            self.set_feature(
+                feature,
+                {"support": "ungraceful", "behaviour": f"a text-match on {prop} failed: {type(e).__name__}: {e}"},
+            )
+            return
+        if controlled and (self.TARGET in controlled or controlled == found):
+            ## The control word, which no event has, finds the probe event,
+            ## or whatever the word found: the text-match is not looked at
+            self.set_feature(
+                feature,
+                {
+                    "support": "unsupported",
+                    "behaviour": f"a text-match on {prop} is ignored: searching for {control!r} "
+                    f"found {len(controlled)} events",
+                },
+            )
+        elif controlled:
+            self.set_feature(
+                feature,
+                {
+                    "support": "broken",
+                    "behaviour": f"a text-match on {prop} for {control!r}, which no event has, finds "
+                    f"{', '.join(sorted(controlled)[:5])}",
+                },
+            )
+        elif found == {self.TARGET}:
+            self.set_feature(feature)
+        elif found:
+            self.set_feature(
+                feature,
+                {
+                    "support": "broken",
+                    "behaviour": f"a text-match on {prop} for {value!r} finds {', '.join(sorted(found)[:5])}, "
+                    "not just the event with it",
+                },
+            )
+        else:
+            try:
+                listed = self.TARGET in self._found()
+            except (ReportError, AuthorizationError, DAVError) as e:
+                require_answer(e)
+                listed = False
+            if listed:
+                self.set_feature(
+                    feature,
+                    {
+                        "support": "broken",
+                        "behaviour": f"a text-match on {prop} for {value!r} finds nothing, "
+                        "while an unfiltered listing has the event",
+                    },
+                )
+            else:
+                self.set_feature(
+                    feature,
+                    {
+                        "support": "unknown",
+                        "behaviour": f"cannot test, a text-match on {prop} finds nothing, "
+                        "and an unfiltered listing does not have the event either",
+                    },
+                )
+
+
+def stop_without_text_search(check) -> bool:
+    """For a probe of a search.text sub-feature: where search.text was
+    found not to work, record its features as unknown, saying so, and
+    return True.  What the probe would see there is the text-match ignored
+    or failing, not the sub-feature."""
+    level = check.feature_checked(CheckTextSearch.TEXT_FEATURE, str)
+    if level not in ("unsupported", "broken", "ungraceful"):
+        return False
+    for feature in check.features_to_be_checked:
+        check.set_feature(feature, {"support": "unknown", "behaviour": f"cannot test, search.text is {level}"})
+    return True
 
 
 class CheckCaseSensitiveSearch(Check):
@@ -8266,7 +8520,7 @@ class CheckCaseSensitiveSearch(Check):
     index not caught up yet), as that has to match under both collations.
     """
 
-    depends_on = {CheckSearch}
+    depends_on = {CheckSearch, CheckTextSearch}
     SENSITIVE = "search.text.case-sensitive"
     INSENSITIVE = "search.text.case-insensitive"
     features_to_be_checked = {SENSITIVE, INSENSITIVE}
@@ -8279,7 +8533,7 @@ class CheckCaseSensitiveSearch(Check):
         searcher = CalDAVSearcher(event=True)
         if text is not None:
             searcher.add_property_filter("SUMMARY", text, case_sensitive=case_sensitive)
-        return searcher.search(cal, post_filter=False)
+        return searcher.search(cal, post_filter=False, compatibility_workarounds=False)
 
     @classmethod
     def _uids_without_text(cls, objects):
@@ -8320,6 +8574,8 @@ class CheckCaseSensitiveSearch(Check):
         }
 
     def _run_check(self):
+        if stop_without_text_search(self):
+            return
         cal = self.checker.calendar
 
         try:
@@ -8378,12 +8634,14 @@ class CheckSubstringSearch(Check):
     ignoring the contains match-type.
     """
 
-    depends_on = {CheckSearch}
+    depends_on = {CheckSearch, CheckTextSearch}
     features_to_be_checked = {
         "search.text.substring",
     }
 
     def _run_check(self):
+        if stop_without_text_search(self):
+            return
         cal = self.checker.calendar
 
         try:
@@ -8391,7 +8649,7 @@ class CheckSubstringSearch(Check):
             ## the full summary (should match regardless of substring support)
             searcher_exact = CalDAVSearcher(event=True)
             searcher_exact.add_property_filter("SUMMARY", "simple event with a start time and an end time")
-            results_exact = searcher_exact.search(cal, post_filter=False)
+            results_exact = searcher_exact.search(cal, post_filter=False, compatibility_workarounds=False)
 
             if len(results_exact) != 1:
                 ## Text search doesn't filter properly, can't determine
@@ -8402,7 +8660,7 @@ class CheckSubstringSearch(Check):
             ## Now search for a substring of the same summary
             searcher_sub = CalDAVSearcher(event=True)
             searcher_sub.add_property_filter("SUMMARY", "simple event")
-            results_sub = searcher_sub.search(cal, post_filter=False)
+            results_sub = searcher_sub.search(cal, post_filter=False, compatibility_workarounds=False)
 
             self.set_feature("search.text.substring", len(results_sub) == 1)
         except (ReportError, DAVError) as e:
@@ -8432,7 +8690,7 @@ class CheckNegatedTextSearch(Check):
     search.text.case-*.
     """
 
-    depends_on = {CheckSearch}
+    depends_on = {CheckSearch, CheckTextSearch}
     FEATURE = "search.text.negate"
     features_to_be_checked = {FEATURE}
     TARGET = "csc_negate_probe"
@@ -8468,6 +8726,8 @@ class CheckNegatedTextSearch(Check):
         self.set_feature(self.FEATURE, {"support": "unknown", "behaviour": f"cannot test, {why}"})
 
     def _run_check(self):
+        if stop_without_text_search(self):
+            return
         start = datetime.now(tz=utc).replace(microsecond=0) + timedelta(days=1)
         try:
             event = self.checker.calendar.add_event(
@@ -11163,6 +11423,7 @@ class CheckOpenTimeRangeSearch(Check):
                 todo=True,
                 include_completed=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             results_b = tasklist.search(
                 start=datetime(base, 1, 18, 11, 0, 0, tzinfo=utc),
@@ -11170,6 +11431,7 @@ class CheckOpenTimeRangeSearch(Check):
                 todo=True,
                 include_completed=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             found_a = any(r.component.get("UID") == "csc_task_with_duration" for r in results_a)
             found_b = any(r.component.get("UID") == "csc_task_with_duration" for r in results_b)
@@ -11206,12 +11468,14 @@ class CheckOpenTimeRangeSearch(Check):
                     end=datetime(base, 1, 17, 14, 0, 0, tzinfo=utc),
                     event=True,
                     post_filter=False,
+                    compatibility_workarounds=False,
                 )
                 ev_b = cal.search(
                     start=datetime(base, 1, 17, 11, 0, 0, tzinfo=utc),
                     end=datetime(base, 1, 17, 12, 30, 0, tzinfo=utc),
                     event=True,
                     post_filter=False,
+                    compatibility_workarounds=False,
                 )
                 ev_found_a = any(r.component.get("UID") == "csc_event_with_duration" for r in ev_a)
                 ev_found_b = any(r.component.get("UID") == "csc_event_with_duration" for r in ev_b)
@@ -11270,6 +11534,7 @@ class CheckOpenTimeRangeSearch(Check):
                 todo=True,
                 include_completed=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             returned_uids = {r.component.get("UID") for r in results}
             found_future = bool(returned_uids & known_future_uids)
@@ -11298,6 +11563,7 @@ class CheckOpenTimeRangeSearch(Check):
                 todo=True,
                 include_completed=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             found = any(r.component.get("UID") == "csc_simple_task3" for r in results)
             self.set_feature("search.time-range.open.end", found)
@@ -11353,6 +11619,7 @@ class CheckTodoTimeRangeStrict(Check):
                 todo=True,
                 include_completed=True,
                 post_filter=False,
+                compatibility_workarounds=False,
             )
             returned_uids = {r.component.get("UID") for r in results}
 
