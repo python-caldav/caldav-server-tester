@@ -2,7 +2,10 @@
 
 The probe stores one event with a one-word SUMMARY and searches SUMMARY
 for that word and for a control word no event has; then UID for the
-event's UID and for a control UID.  The searches go out with the
+event's UID and for a control UID.  Two more events, CLASS:CONFIDENTIAL
+and CLASS:PRIVATE, each with a one-word SUMMARY of its own, are searched
+for by that word (search.text.non-public): Zimbra never matches a
+text-match on SUMMARY against them.  The searches go out with the
 library's workarounds off and no client-side filtering, so what comes
 back is what the server answered.  iCloud answers any UID filter with
 412 (https://github.com/python-caldav/caldav/issues/783); OX, SOGo and
@@ -23,18 +26,26 @@ from caldav_server_tester.checks import CheckTextSearch
 
 TEXT = "search.text"
 UID = "search.text.uid"
+NONPUBLIC = "search.text.non-public"
 TARGET = "csc_textsearch_probe"
 WORD = "csctextsearchprobe"
 OTHERS = {
     "csc_simple_event1": "simple event with a start time and an end time",
     "csc_event_with_categories": "event with categories",
 }
-ALL = {TARGET: WORD, **OTHERS}
+CONF_UID = "csc_confidential_probe"
+CONF_WORD = "cscconfidentialprobe"
+PRIV_UID = "csc_private_probe"
+PRIV_WORD = "cscprivateprobe"
+CLASSES = {CONF_UID: "CONFIDENTIAL", PRIV_UID: "PRIVATE"}
+ALL = {TARGET: WORD, CONF_UID: CONF_WORD, PRIV_UID: PRIV_WORD, **OTHERS}
 
 
-def _event(uid: str) -> Mock:
+def _event(uid: str, classes: dict[str, str]) -> Mock:
     event = Mock()
     event.icalendar_component = {"UID": uid, "SUMMARY": ALL.get(uid, "")}
+    if uid in classes:
+        event.icalendar_component["CLASS"] = classes[uid]
     return event
 
 
@@ -54,6 +65,19 @@ def _ignores_summary(prop, value, visible):
     return _honest(prop, value, visible)
 
 
+def _hides(*classes):
+    """Zimbra: a text-match on SUMMARY never matches an event with one of
+    these classes, plain or negated; UID and the listing still have it"""
+
+    def server(prop, value, visible):
+        found = _honest(prop, value, visible)
+        if prop == "summary":
+            return [uid for uid in found if CLASSES.get(uid) not in classes]
+        return found
+
+    return server
+
+
 def _ignores_all(prop, value, visible):
     """OX and Robur: every text-match is ignored"""
     return list(visible)
@@ -65,11 +89,19 @@ def no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _probe(
-    monkeypatch: pytest.MonkeyPatch, server=_honest, visible=tuple(ALL), stored=None, features=None, log=None, cal=None
+    monkeypatch: pytest.MonkeyPatch,
+    server=_honest,
+    visible=tuple(ALL),
+    stored=None,
+    features=None,
+    log=None,
+    cal=None,
+    classes=CLASSES,
 ):
     """``server(prop, value, visible)`` gives the UIDs found, or raises;
     prop and value are None for an unfiltered listing.  ``log`` gets
-    (prop, value) of each search, in order."""
+    (prop, value) of each search, in order.  ``classes`` is the CLASS the
+    server kept, by UID."""
 
     def search(self, calendar, *args, **kwargs):
         assert kwargs.get("post_filter") is False
@@ -81,7 +113,7 @@ def _probe(
         value = self._property_filters[prop] if prop else None
         if log is not None:
             log.append((prop, value))
-        return [_event(uid) for uid in server(prop, value, visible)]
+        return [_event(uid, classes) for uid in server(prop, value, visible)]
 
     client = Mock()
     client.features = FeatureSet(features or {})
@@ -104,8 +136,8 @@ def _behaviour(checker: ServerQuirkChecker, feature: str) -> str:
     return checker.features_checked.is_supported(feature, dict).get("behaviour", "")
 
 
-def test_the_check_declares_both_features() -> None:
-    assert CheckTextSearch.features_to_be_checked == {TEXT, UID}
+def test_the_check_declares_its_features() -> None:
+    assert CheckTextSearch.features_to_be_checked == {TEXT, UID, NONPUBLIC}
 
 
 def test_full_on_a_server_that_filters(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -115,12 +147,14 @@ def test_full_on_a_server_that_filters(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _support(checker, UID) == "full"
     assert cal.add_event.call_args.kwargs["uid"] == TARGET
     assert cal.add_event.call_args.kwargs["summary"] == WORD
-    cal.add_event.return_value.delete.assert_called_once()
+    ## The probe event and the two non-public ones
+    assert cal.add_event.return_value.delete.call_count == 3
     searched = {(prop, value) for prop, value in log}
     assert ("summary", WORD) in searched
     assert ("uid", TARGET) in searched
     ## A control word and a control UID no event has
-    controls = [value for prop, value in searched if (prop, value) not in {("summary", WORD), ("uid", TARGET)}]
+    probes = {("summary", WORD), ("uid", TARGET), ("summary", CONF_WORD), ("summary", PRIV_WORD), (None, None)}
+    controls = [value for prop, value in searched if (prop, value) not in probes]
     assert len(controls) == 2
     ## Not even a prefix in common with the probe word and UID
     assert all(value[4:8] not in WORD and value[4:8] not in TARGET for value in controls)
@@ -298,7 +332,7 @@ def test_the_probe_event_is_deleted_when_a_search_is_not_answered(monkeypatch: p
     cal = Mock()
     with pytest.raises(ReportError):
         _probe(monkeypatch, server, cal=cal)
-    cal.add_event.return_value.delete.assert_called_once()
+    assert cal.add_event.return_value.delete.call_count == 3
 
 
 def test_unknown_when_the_probe_event_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -306,5 +340,148 @@ def test_unknown_when_the_probe_event_is_refused(monkeypatch: pytest.MonkeyPatch
     checker, _ = _probe(monkeypatch, stored=PutError("403 Forbidden"), log=log)
     assert _support(checker, TEXT) == "unknown"
     assert _support(checker, UID) == "unknown"
+    assert _support(checker, NONPUBLIC) == "unknown"
     assert "could not be stored" in _behaviour(checker, TEXT)
     assert log == []
+
+
+## search.text.non-public
+
+
+def test_non_public_full_where_they_are_matched_like_others(monkeypatch: pytest.MonkeyPatch) -> None:
+    log = []
+    checker, cal = _probe(monkeypatch, log=log)
+    assert _support(checker, NONPUBLIC) == "full"
+    stored = {call.kwargs["uid"]: call.kwargs for call in cal.add_event.call_args_list}
+    assert stored[CONF_UID]["class_"] == "CONFIDENTIAL"
+    assert stored[CONF_UID]["summary"] == CONF_WORD
+    assert stored[PRIV_UID]["class_"] == "PRIVATE"
+    assert stored[PRIV_UID]["summary"] == PRIV_WORD
+    assert "class_" not in stored[TARGET]
+    assert ("summary", CONF_WORD) in log
+    assert ("summary", PRIV_WORD) in log
+
+
+def test_the_non_public_events_are_stored_before_the_probe_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    ## A search index catching up (Stalwart) has them once it has the
+    ## probe event, which the word search waits for
+    checker, cal = _probe(monkeypatch)
+    assert cal.add_event.call_args_list[-1].kwargs["uid"] == TARGET
+
+
+def test_non_public_unsupported_where_zimbra_hides_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    checker, _ = _probe(monkeypatch, _hides("CONFIDENTIAL", "PRIVATE"))
+    assert _support(checker, TEXT) == "full"
+    assert _support(checker, UID) == "full"
+    assert _support(checker, NONPUBLIC) == "unsupported"
+    behaviour = _behaviour(checker, NONPUBLIC)
+    assert "CLASS:CONFIDENTIAL" in behaviour
+    assert "CLASS:PRIVATE" in behaviour
+
+
+def test_non_public_unsupported_names_only_the_class_not_matched(monkeypatch: pytest.MonkeyPatch) -> None:
+    checker, _ = _probe(monkeypatch, _hides("PRIVATE"))
+    assert _support(checker, NONPUBLIC) == "unsupported"
+    behaviour = _behaviour(checker, NONPUBLIC)
+    assert "CLASS:PRIVATE" in behaviour
+    assert "CONFIDENTIAL" not in behaviour
+
+
+def test_non_public_broken_where_the_word_finds_other_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    def server(prop, value, visible):
+        if prop == "summary" and value == CONF_WORD:
+            return [CONF_UID, "csc_simple_event1"]
+        return _honest(prop, value, visible)
+
+    checker, _ = _probe(monkeypatch, server)
+    assert _support(checker, TEXT) == "full"
+    assert _support(checker, NONPUBLIC) == "broken"
+    assert "csc_simple_event1" in _behaviour(checker, NONPUBLIC)
+
+
+def test_non_public_unknown_where_the_event_is_not_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    checker, _ = _probe(monkeypatch, visible=(TARGET, PRIV_UID, *OTHERS))
+    assert _support(checker, TEXT) == "full"
+    assert _support(checker, NONPUBLIC) == "unknown"
+    assert "listing" in _behaviour(checker, NONPUBLIC)
+
+
+@pytest.mark.parametrize("server", [_ignores_all, _ignores_summary], ids=["ox", "sogo"])
+def test_non_public_unknown_where_search_text_does_not_work(monkeypatch: pytest.MonkeyPatch, server) -> None:
+    checker, _ = _probe(monkeypatch, server)
+    assert _support(checker, NONPUBLIC) == "unknown"
+    assert "search.text is unsupported" in _behaviour(checker, NONPUBLIC)
+
+
+def test_non_public_unknown_where_a_non_public_event_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    def store(**kwargs):
+        if kwargs.get("class_"):
+            raise PutError("403 Forbidden")
+        return Mock()
+
+    checker, _ = _probe(monkeypatch, stored=store)
+    assert _support(checker, TEXT) == "full"
+    assert _support(checker, NONPUBLIC) == "unknown"
+    assert "could not be stored" in _behaviour(checker, NONPUBLIC)
+
+
+def test_non_public_ungraceful_where_its_search_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    def server(prop, value, visible):
+        if prop == "summary" and value == PRIV_WORD:
+            raise ReportError("400 Bad Request")
+        return _honest(prop, value, visible)
+
+    checker, _ = _probe(monkeypatch, server)
+    assert _support(checker, TEXT) == "full"
+    assert _support(checker, NONPUBLIC) == "ungraceful"
+
+
+@pytest.mark.parametrize(
+    "classes",
+    [{}, {CONF_UID: "PUBLIC", PRIV_UID: "PUBLIC"}, {CONF_UID: "CONFIDENTIAL"}],
+    ids=["dropped", "public", "one-dropped"],
+)
+def test_non_public_unknown_where_the_class_is_not_kept(monkeypatch: pytest.MonkeyPatch, classes) -> None:
+    ## Nothing non-public was searched for, so finding it says nothing
+    checker, _ = _probe(monkeypatch, classes=classes)
+    assert _support(checker, TEXT) == "full"
+    assert _support(checker, NONPUBLIC) == "unknown"
+    behaviour = _behaviour(checker, NONPUBLIC)
+    assert "CLASS:PRIVATE" in behaviour
+    assert "keep" in behaviour
+
+
+def test_non_public_unsupported_where_one_class_is_hidden_and_the_other_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checker, _ = _probe(monkeypatch, _hides("PRIVATE"), classes={PRIV_UID: "PRIVATE"})
+    assert _support(checker, NONPUBLIC) == "unsupported"
+    assert "CLASS:CONFIDENTIAL" not in _behaviour(checker, NONPUBLIC)
+
+
+def test_non_public_is_retried_while_the_server_indexes(monkeypatch: pytest.MonkeyPatch) -> None:
+    ## The index need not catch up in the order the events were stored
+    misses = iter([True, True])
+
+    def server(prop, value, visible):
+        if prop == "summary" and value == PRIV_WORD and next(misses, False):
+            return []
+        return _honest(prop, value, visible)
+
+    checker, _ = _probe(monkeypatch, server)
+    assert _support(checker, NONPUBLIC) == "full"
+
+
+def test_the_wait_for_the_index_is_shared_by_the_non_public_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps = []
+    monkeypatch.setattr("caldav_server_tester.checks.time.sleep", sleeps.append)
+    checker, _ = _probe(monkeypatch, _hides("CONFIDENTIAL", "PRIVATE"))
+    assert _support(checker, NONPUBLIC) == "unsupported"
+    assert sleeps == [1, 2, 4]
+
+
+def test_every_probe_event_is_deleted_though_one_delete_gets_no_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    cal = Mock()
+    cal.add_event.return_value.delete.side_effect = ConnectionError("connection lost")
+    _probe(monkeypatch, cal=cal)
+    assert cal.add_event.return_value.delete.call_count == 3

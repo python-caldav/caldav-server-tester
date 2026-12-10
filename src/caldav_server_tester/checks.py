@@ -8435,6 +8435,13 @@ class CheckTextSearch(Check):
     every server has to support; which collations work is search.text.case-*.
     The UID search sends i;octet, as caldav's lookup by UID does.
 
+    Two more events, CLASS:CONFIDENTIAL and CLASS:PRIVATE, each with a
+    one-word SUMMARY of its own, are searched for by that word where
+    search.text works (``search.text.non-public``).  Zimbra never matches a
+    text-match on SUMMARY or DESCRIPTION against them, also for their owner,
+    while CLASS and UID filters find them.  A CLASS the server did not keep
+    says nothing: the event searched for was a public one.
+
     Every search goes out with ``compatibility_workarounds=False`` and
     ``post_filter=False``: caldav took the text-match out of the query on OX
     and filtered the answer itself, and a "full" was recorded for a server
@@ -8444,9 +8451,16 @@ class CheckTextSearch(Check):
     depends_on = {PrepareCalendar}
     TEXT_FEATURE = "search.text"
     UID_FEATURE = "search.text.uid"
-    features_to_be_checked = {TEXT_FEATURE, UID_FEATURE}
+    NON_PUBLIC_FEATURE = "search.text.non-public"
+    features_to_be_checked = {TEXT_FEATURE, UID_FEATURE, NON_PUBLIC_FEATURE}
     TARGET = "csc_textsearch_probe"
     WORD = "csctextsearchprobe"
+    ## UID and SUMMARY of each non-public event; they share no prefix with
+    ## the probe event's, nor with each other
+    NON_PUBLIC = {
+        "CONFIDENTIAL": ("csc_confidential_probe", "cscconfidentialprobe"),
+        "PRIVATE": ("csc_private_probe", "cscprivateprobe"),
+    }
     ## Sharing nothing with the probe word and UID, so a server matching
     ## prefixes or fragments does not find the probe event with them
     CONTROL_WORD = "zqvkwxmjcontrol"
@@ -8455,37 +8469,141 @@ class CheckTextSearch(Check):
 
     def _found(self, prop=None, value=None):
         """The UIDs of the events a search finds; unfiltered with no ``prop``"""
+        return set(self._classes(prop, value))
+
+    def _classes(self, prop=None, value=None):
+        """The CLASS of each event a search finds, by UID"""
         searcher = CalDAVSearcher(event=True)
         if prop is not None:
             searcher.add_property_filter(prop, value, case_sensitive=prop == "UID")
         objects = searcher.search(self.checker.calendar, post_filter=False, compatibility_workarounds=False)
-        return {str(o.icalendar_component.get("UID", "")) for o in objects}
+        components = [o.icalendar_component for o in objects]
+        return {str(c.get("UID", "")): str(c.get("CLASS", "PUBLIC")).upper() for c in components}
 
     def _run_check(self):
         start = datetime.now(tz=utc).replace(microsecond=0) + timedelta(days=1)
+        stored = []
         try:
-            event = self.checker.calendar.add_event(
-                uid=self.TARGET, summary=self.WORD, dtstart=start, dtend=start + timedelta(hours=1)
-            )
-        except (DAVError, AuthorizationError) as e:
-            require_answer(e)
-            for feature in self.features_to_be_checked:
+            refused = None
+            try:
+                for class_, (uid, word) in self.NON_PUBLIC.items():
+                    stored.append(
+                        self.checker.calendar.add_event(
+                            uid=uid, summary=word, class_=class_, dtstart=start, dtend=start + timedelta(hours=1)
+                        )
+                    )
+            except (DAVError, AuthorizationError) as e:
+                require_answer(e)
+                refused = f"cannot test, a non-public event could not be stored: {type(e).__name__}: {e}"
+            try:
+                stored.append(
+                    self.checker.calendar.add_event(
+                        uid=self.TARGET, summary=self.WORD, dtstart=start, dtend=start + timedelta(hours=1)
+                    )
+                )
+            except (DAVError, AuthorizationError) as e:
+                require_answer(e)
+                for feature in self.features_to_be_checked:
+                    self.set_feature(
+                        feature,
+                        {
+                            "support": "unknown",
+                            "behaviour": f"cannot test, the probe event could not be stored: {type(e).__name__}: {e}",
+                        },
+                    )
+                return
+            self._grade(self.TEXT_FEATURE, "SUMMARY", self.WORD, self.CONTROL_WORD)
+            self._grade(self.UID_FEATURE, "UID", self.TARGET, self.CONTROL_UID)
+            if refused:
+                self.set_feature(self.NON_PUBLIC_FEATURE, {"support": "unknown", "behaviour": refused})
+            else:
+                self._grade_non_public()
+        finally:
+            for event in stored:
+                try:
+                    event.delete()
+                except (DAVError, OSError):
+                    logging.warning("%s: could not delete a probe event", self.TEXT_FEATURE)
+
+    def _grade_non_public(self):
+        """search.text.non-public: each non-public event searched for by
+        its SUMMARY word, where search.text works"""
+        feature = self.NON_PUBLIC_FEATURE
+        level = self.feature_checked(self.TEXT_FEATURE, str)
+        if level != "full":
+            self.set_feature(feature, {"support": "unknown", "behaviour": f"cannot test, search.text is {level}"})
+            return
+        hidden, not_kept = [], []
+        listing = None
+        ## One wait for the index, shared: a server hiding both events is
+        ## not waited for twice
+        waits = iter(self.INDEX_WAITS)
+        for class_, (uid, word) in self.NON_PUBLIC.items():
+            try:
+                found = self._classes("SUMMARY", word)
+                while not found and (wait := next(waits, None)) is not None:
+                    time.sleep(wait)
+                    found = self._classes("SUMMARY", word)
+                if not found and listing is None:
+                    listing = self._classes()
+            except (ReportError, AuthorizationError, DAVError) as e:
+                require_answer(e)
+                self.set_feature(
+                    feature,
+                    {
+                        "support": "ungraceful",
+                        "behaviour": f"a text-match on SUMMARY for the CLASS:{class_} event's word failed: "
+                        f"{type(e).__name__}: {e}",
+                    },
+                )
+                return
+            if set(found) == {uid}:
+                if found[uid] != class_:
+                    not_kept.append(class_)
+                continue
+            if found:
+                self.set_feature(
+                    feature,
+                    {
+                        "support": "broken",
+                        "behaviour": f"a text-match on SUMMARY for the CLASS:{class_} event's word {word!r} finds "
+                        f"{', '.join(sorted(found)[:5])}, not just that event",
+                    },
+                )
+                return
+            if uid not in listing:
                 self.set_feature(
                     feature,
                     {
                         "support": "unknown",
-                        "behaviour": f"cannot test, the probe event could not be stored: {type(e).__name__}: {e}",
+                        "behaviour": f"cannot test, a text-match on SUMMARY for the CLASS:{class_} event's word "
+                        "finds nothing, and an unfiltered listing does not have the event either",
                     },
                 )
-            return
-        try:
-            self._grade(self.TEXT_FEATURE, "SUMMARY", self.WORD, self.CONTROL_WORD)
-            self._grade(self.UID_FEATURE, "UID", self.TARGET, self.CONTROL_UID)
-        finally:
-            try:
-                event.delete()
-            except (DAVError, AuthorizationError):
-                logging.warning("%s: could not delete the probe event %s", self.TEXT_FEATURE, self.TARGET)
+                return
+            (hidden if listing[uid] == class_ else not_kept).append(class_)
+        if hidden:
+            self.set_feature(
+                feature,
+                {
+                    "support": "unsupported",
+                    "behaviour": "a text-match on SUMMARY never matches an event with "
+                    + " or ".join(f"CLASS:{class_}" for class_ in hidden)
+                    + ", which an unfiltered listing has",
+                },
+            )
+        elif not_kept:
+            self.set_feature(
+                feature,
+                {
+                    "support": "unknown",
+                    "behaviour": "cannot test, the server does not keep "
+                    + " or ".join(f"CLASS:{class_}" for class_ in not_kept)
+                    + " of an event",
+                },
+            )
+        else:
+            self.set_feature(feature)
 
     def _grade(self, feature, prop, value, control):
         try:
