@@ -1882,14 +1882,25 @@ class PrepareCalendar(Check):
             ## but the setup goes on in a calendar of its own all the same
             mixed = self._mixed_calendar(mixed_exc)
             try:
-                tasklist = self._own_calendar(f"{cal_id}_tasks", Todo)
-                tasklist.todos()
-            except Exception:
-                tasklist = self.checker.principal.make_calendar(
-                    cal_id=f"{cal_id}_tasks",
-                    name=f"{name} - tasks",
-                    supported_calendar_component_set=["VTODO"],
+                tasklist = self._configured_task_list()
+            except DAVError as e:
+                ## answer-checked: only unknown is graded; checker.tasklist stays
+                ## the event calendar
+                self.set_feature(
+                    "save-load.todo",
+                    {"support": "unknown", "behaviour": f"cannot test, the configured task list was not found ({e})"},
                 )
+                return False
+            if tasklist is None:
+                try:
+                    tasklist = self._own_calendar(f"{cal_id}_tasks", Todo)
+                    tasklist.todos()
+                except Exception:
+                    tasklist = self.checker.principal.make_calendar(
+                        cal_id=f"{cal_id}_tasks",
+                        name=f"{name} - tasks",
+                        supported_calendar_component_set=["VTODO"],
+                    )
             self.checker.tasklist = tasklist
             try:
                 task_with_dtstart = add_if_not_existing(
@@ -1907,8 +1918,24 @@ class PrepareCalendar(Check):
             self.set_feature("save-load.todo.mixed-calendar", mixed)
         return True
 
-    @staticmethod
-    def _todo_refused(exc, mixed_exc, tasklist):
+    def _configured_task_list(self):
+        """The task list the configuration names, or None.
+
+        A server may take tasks only in a task list made outside CalDAV - on
+        Bedework 5 every calendar a client creates is VEVENT-only.  The
+        ``tasks`` key of ``test-calendar.compatibility-tests`` names one, by
+        ``cal_id``, ``cal_url`` or ``name`` (as ``principal.calendar()``
+        takes them).  The tester stores its task fixtures there and never
+        deletes it; see ``ServerQuirkChecker.configured_task_list``.
+        """
+        lookup = self.checker.configured_task_list_lookup()
+        if not lookup:
+            return None
+        tasklist = self.checker.principal.calendar(**lookup)
+        self.checker.configured_task_list = tasklist
+        return tasklist
+
+    def _todo_refused(self, exc, mixed_exc, tasklist):
         """``save-load.todo`` where the task calendar refused a task with
         ``exc``, after the event calendar refused it with ``mixed_exc``.
 
@@ -1919,11 +1946,23 @@ class PrepareCalendar(Check):
         server may take tasks in a task list it provides itself, or one made
         in its web UI, which the probe has no way to find.  So ``fragile``.
         It takes both saves refused by the server: one nobody answered says
-        nothing about where a task may go."""
+        nothing about where a task may go.
+
+        A task list the configuration names is ``unknown`` where it cannot be
+        read or does not hold VTODO: the configuration is wrong, which says
+        nothing about the server."""
         verdict = graded_refusal(exc, "saving a task is refused ({answer})")
         if verdict["support"] != "ungraceful" or refusal_status(mixed_exc) is None:
             return verdict
         components = reported_components(tasklist)
+        if tasklist is self.checker.configured_task_list and (
+            components is None or components and "VTODO" not in components
+        ):
+            problem = f"only holds {', '.join(components)}" if components else "could not be read - does it exist?"
+            return {
+                "support": "unknown",
+                "behaviour": f"cannot test, the configured task list refuses a task ({refusal_status(exc)}) and {problem}",
+            }
         if not components or "VTODO" in components:
             return verdict
         return {
@@ -1932,7 +1971,8 @@ class PrepareCalendar(Check):
                 "no calendar the tester can make takes a VTODO: the event calendar refuses one, and one asked "
                 f"to hold VTODO only holds {', '.join(components)} (the requested component set is ignored) "
                 f"and refuses it ({refusal_status(exc)}); a task list the server provides, or one made "
-                "outside CalDAV, may still take tasks, but the tester cannot see one"
+                "outside CalDAV, may still take tasks - name it under 'tasks' in "
+                "test-calendar.compatibility-tests to have it used"
             ),
         }
 

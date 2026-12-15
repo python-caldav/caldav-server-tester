@@ -350,6 +350,22 @@ class ServerQuirkChecker:
                     pass
         return removed, errors
 
+    ## The task list PrepareCalendar took from the configuration, if any:
+    ## never deleted, only purged of csc_ objects
+    configured_task_list = None
+
+    ## The keys of a calendar lookup, as principal.calendar() takes them
+    CALENDAR_LOOKUP_KEYS = ("name", "cal_id", "cal_url")
+
+    def configured_task_list_lookup(self):
+        """The ``principal.calendar()`` keywords for the task list named under
+        ``tasks`` in ``test-calendar.compatibility-tests``; empty when none is."""
+        test_cal_info = self.expected_features.is_supported("test-calendar.compatibility-tests", return_type=dict)
+        tasks = test_cal_info.get("tasks") if isinstance(test_cal_info, dict) else None
+        if not isinstance(tasks, dict):
+            return {}
+        return {k: v for k, v in tasks.items() if k in self.CALENDAR_LOOKUP_KEYS}
+
     def cleanup(self, force=True):
         """
         Remove anything added by the PrepareCalendar check.
@@ -361,8 +377,9 @@ class ServerQuirkChecker:
         it (``calendar_was_created``).  When ``--caldav-calendar`` points the tool
         at a pre-existing user calendar, that calendar is never deleted; only its
         ``csc_*`` fixtures are purged.  The dedicated task/journal sibling
-        calendars are always ones the tool created, so they are deleted wholesale
-        when the server supports it.
+        calendars are ones the tool created, so they are deleted wholesale when
+        the server supports it - except a task list taken from the
+        configuration (``configured_task_list``), which is only purged.
 
         Afterwards the search-cache delay is switched off: its wrap of
         CalDAVSearcher.search is class-level and would otherwise delay every
@@ -424,11 +441,12 @@ class ServerQuirkChecker:
                 purge_targets.append(self.calendar)
 
             ## tasklist/journallist are separate calendars only when PrepareCalendar
-            ## created them itself, so deleting those wholesale is always safe.
+            ## created them itself or the configuration named one; the former
+            ## may go wholesale.
             for sibling in (self.tasklist, self.journallist):
                 if sibling is self.calendar:
                     continue
-                if can_delete_calendars:
+                if can_delete_calendars and sibling is not self.configured_task_list:
                     delete_or_purge(sibling)
                 else:
                     purge_targets.append(sibling)
@@ -459,6 +477,8 @@ class ServerQuirkChecker:
         ## delete them (calendar_was_created); the sweep runs afterwards and
         ## would otherwise undo that guard.
         spared = set()
+        if self.configured_task_list is not None:
+            spared.add(str(getattr(self.configured_task_list, "url", "")).rstrip("/"))
         if not getattr(self, "calendar_was_created", False):
             for attr in ("calendar", "tasklist", "journallist"):
                 cal = getattr(self, attr, None)
@@ -513,6 +533,16 @@ class ServerQuirkChecker:
             try:
                 c = self.principal.calendar(cal_id=cid)
                 c.get_display_name()  ## force a request so non-existent calendars raise
+                candidates.append(c)
+            except Exception:
+                pass
+
+        ## the task list the configuration names
+        lookup = self.configured_task_list_lookup()
+        if lookup:
+            try:
+                c = self.principal.calendar(**lookup)
+                c.get_display_name()
                 candidates.append(c)
             except Exception:
                 pass
