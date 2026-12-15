@@ -1899,13 +1899,42 @@ class PrepareCalendar(Check):
                     dtstart=date(base, 1, 7),
                 )
             except DAVError as e:
-                self.set_feature("save-load.todo", graded_refusal(e, "saving a task is refused ({answer})"))
+                self.set_feature("save-load.todo", self._todo_refused(e, mixed_exc, tasklist))
                 return False
 
             task_with_dtstart.load()
             self.set_feature("save-load.todo")
             self.set_feature("save-load.todo.mixed-calendar", mixed)
         return True
+
+    @staticmethod
+    def _todo_refused(exc, mixed_exc, tasklist):
+        """``save-load.todo`` where the task calendar refused a task with
+        ``exc``, after the event calendar refused it with ``mixed_exc``.
+
+        A failed save is ``ungraceful``.  But where the calendar made for
+        tasks reports a component set without VTODO - the server ignored the
+        restriction it was asked for, as Bedework 5 does - no calendar a
+        client can make takes a VTODO.  That is not ``unsupported``: the
+        server may take tasks in a task list it provides itself, or one made
+        in its web UI, which the probe has no way to find.  So ``fragile``.
+        It takes both saves refused by the server: one nobody answered says
+        nothing about where a task may go."""
+        verdict = graded_refusal(exc, "saving a task is refused ({answer})")
+        if verdict["support"] != "ungraceful" or refusal_status(mixed_exc) is None:
+            return verdict
+        components = reported_components(tasklist)
+        if not components or "VTODO" in components:
+            return verdict
+        return {
+            "support": "fragile",
+            "behaviour": (
+                "no calendar the tester can make takes a VTODO: the event calendar refuses one, and one asked "
+                f"to hold VTODO only holds {', '.join(components)} (the requested component set is ignored) "
+                f"and refuses it ({refusal_status(exc)}); a task list the server provides, or one made "
+                "outside CalDAV, may still take tasks, but the tester cannot see one"
+            ),
+        }
 
     @staticmethod
     def _mixed_calendar(exc):
@@ -3600,7 +3629,7 @@ class CheckSupportedComponentSet(Check):
     _REFUSED_BY_TEST_CALENDAR = ("unsupported", "ungraceful", "broken")
 
     def _run_check(self) -> None:
-        reported = self._reported(getattr(self.checker, "calendar", None))
+        reported = reported_components(getattr(self.checker, "calendar", None))
         self._set_exists(reported)
 
         honoured = None
@@ -3624,18 +3653,6 @@ class CheckSupportedComponentSet(Check):
         self._set_honoured(honoured, self._test_calendar_refuses(reported) if honoured is None else [])
 
     ## property-exists, on the test calendar
-
-    def _reported(self, cal):
-        """The component set ``cal`` reports: a list, ``[]`` when the property
-        is absent, ``None`` when it could not be read."""
-        if cal is None:
-            return None
-        try:
-            return list(cal.get_supported_components(with_fallback=False))
-        except (DAVError, AuthorizationError) as exc:
-            ## The library raises a PropfindError carrying no status for an
-            ## absent property; a failed PROPFIND carries one.
-            return None if (dav_error_status(exc) or getattr(exc, "status", None)) else []
 
     def _set_exists(self, reported) -> None:
         if reported is None:
@@ -3747,7 +3764,7 @@ class CheckSupportedComponentSet(Check):
             )
             return None
 
-        reported = self._reported(cal)
+        reported = reported_components(cal)
         ## VJOURNAL as well: it is the type the most servers refuse outright, so
         ## where the calendar reports no set (every type must then be taken) it
         ## is the one that shows the property is missing for a reason.
@@ -3834,7 +3851,7 @@ class CheckSupportedComponentSet(Check):
                 {"support": "unknown", "behaviour": "the calendar was accepted but never became queryable"},
             )
             return
-        reported = self._reported(cal)
+        reported = reported_components(cal)
         stored = {component: self._store(cal, component) for component in self.SEVERAL}
         self.set_feature(self.MULTIPLE, self._grade_several(reported, stored))
 
@@ -4215,6 +4232,23 @@ def no_second_calendar(exc):
     if refusal_status(exc) is None:
         return f"cannot test, making a second calendar got no answer from the server ({exc})"
     return "cannot test, have access to only one calendar"
+
+
+def reported_components(cal):
+    """The component set ``cal`` reports: a list, ``[]`` when the property
+    is absent, ``None`` when it could not be read.
+
+    ``with_fallback=False``: the fallback answers with the RFC default set
+    for a server that reports nothing, which is the right answer for a client
+    and the wrong one for a probe."""
+    if cal is None:
+        return None
+    try:
+        return list(cal.get_supported_components(with_fallback=False))
+    except (DAVError, AuthorizationError) as exc:
+        ## The library raises a PropfindError carrying no status for an
+        ## absent property; a failed PROPFIND carries one.
+        return None if (dav_error_status(exc) or getattr(exc, "status", None)) else []
 
 
 def graded_refusal(exc, refused):

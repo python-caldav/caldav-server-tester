@@ -17,7 +17,7 @@ from unittest.mock import Mock
 import pytest
 from caldav import Todo
 from caldav.compatibility_hints import FeatureSet
-from caldav.lib.error import AuthorizationError
+from caldav.lib.error import AuthorizationError, PropfindError
 
 from caldav_server_tester.checker import ServerQuirkChecker
 from caldav_server_tester.checks import (
@@ -39,9 +39,18 @@ def _fixture_object(uid: str) -> Mock:
     return obj
 
 
-def _todo_hostile_calendar() -> Mock:
-    """A calendar that stores anything but a VTODO - 403 on those, as Bedework."""
+def _todo_hostile_calendar(components: list[str] | None = None) -> Mock:
+    """A calendar that stores anything but a VTODO - 403 on those, as Bedework.
+
+    ``components`` is the supported-calendar-component-set it reports, VEVENT
+    alone by default: Bedework ignores the VTODO-only set it is asked for.
+    ``None`` is a calendar without the property.
+    """
     calendar = Mock()
+    if components is None:
+        calendar.get_supported_components.side_effect = PropfindError("supported-calendar-component-set not supported")
+    else:
+        calendar.get_supported_components.return_value = components
 
     saved: list[Mock] = []
 
@@ -70,7 +79,9 @@ def _todo_hostile_calendar() -> Mock:
     return calendar
 
 
-def _checker_for_todo_hostile_server() -> tuple[ServerQuirkChecker, Mock]:
+def _checker_for_todo_hostile_server(
+    components: list[str] | None = ["VEVENT"],  # noqa: B006 - never mutated
+) -> tuple[ServerQuirkChecker, Mock]:
     client = Mock()
     client.features = FeatureSet()
     client.features.copy_feature_set({"test-calendar.compatibility-tests": {}}, collapse=False)
@@ -81,7 +92,7 @@ def _checker_for_todo_hostile_server() -> tuple[ServerQuirkChecker, Mock]:
     checker._checks_run.add(CheckMakeDeleteCalendar)
     checker._features_checked.copy_feature_set({"create-calendar": {"support": "full"}}, collapse=False)
 
-    calendar = _todo_hostile_calendar()
+    calendar = _todo_hostile_calendar(components)
     checker.principal.calendar.return_value = calendar
     checker.principal.make_calendar.return_value = calendar
     return checker, calendar
@@ -142,3 +153,33 @@ class TestTodolessServerIsStillProfiled:
         checker, _calendar = _checker_for_todo_hostile_server()
         PrepareCalendar(checker).run_check()
         assert _measured(checker, "save-load.get-by-url")
+
+
+class TestNoVtodoCollectionIsNotAFailedSave:
+    """``ungraceful`` says "it works, but the client has to catch an error".
+    That fits a VTODO calendar refusing a task, not a server where no
+    calendar a client can make takes one.  Such a server may still take tasks
+    in a task list it provides itself, which the probe cannot see: fragile."""
+
+    def _todo(self, components: list[str] | None) -> dict[str, Any]:
+        checker, _calendar = _checker_for_todo_hostile_server(components)
+        PrepareCalendar(checker).run_check()
+        return checker.features_checked._server_features["save-load.todo"]
+
+    def test_a_task_calendar_that_ignores_vtodo_is_fragile(self) -> None:
+        """Not unsupported: a task list the server provides, or one made in
+        its web UI, may well take tasks - the probe just cannot find one."""
+        verdict = self._todo(["VEVENT"])
+        assert verdict["support"] == "fragile"
+        assert "VTODO" in verdict["behaviour"]
+        assert "task list" in verdict["behaviour"]
+
+    def test_a_task_calendar_that_lists_vtodo_and_refuses_is_ungraceful(self) -> None:
+        verdict = self._todo(["VTODO"])
+        assert verdict["support"] == "ungraceful"
+
+    def test_a_task_calendar_without_the_property_is_ungraceful(self) -> None:
+        """Without the property it must take every type (RFC 4791 section
+        5.2.3), so the refusal is a failed save."""
+        verdict = self._todo(None)
+        assert verdict["support"] == "ungraceful"
