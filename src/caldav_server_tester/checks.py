@@ -8,7 +8,7 @@ import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import NamedTuple
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape as xml_escape
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -6442,6 +6442,127 @@ class CheckSupportedTaskModes(Check):
             for found in propstat.iter(self.SET):
                 return [(m.text or "").strip() for m in found.iter(self.MODE)]
         return []
+
+
+class CheckListedMembersExist(Check):
+    """
+    Checks whether every calendar a Depth: 1 PROPFIND of the calendar home
+    lists is there: a Depth: 0 PROPFIND of each listed calendar must not
+    answer 404.  Bedework 5 lists a tasks/ calendar that answers 404;
+    Bedework 3.10 does not.  Other errors say nothing about whether a
+    calendar is there, so they are not counted either way.
+    """
+
+    depends_on = {PrepareCalendar}
+    FEATURE = "propfind.listed-members-exist"
+    features_to_be_checked = {FEATURE}
+    BODY = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>'
+    )
+
+    def _run_check(self) -> None:
+        try:
+            home = str(self.checker.principal.calendar_home_set.url)
+        except Exception:  ## no principal, or a home-set PROPFIND that failed
+            self.set_feature(self.FEATURE, {"support": "unknown", "behaviour": "cannot test, no calendar home"})
+            return
+        try:
+            listing = self.client.request(home, "PROPFIND", self.BODY, {"Depth": "1"})
+        except (DAVError, OSError) as e:
+            listing = None
+            failure = str(require_answer(e))
+        else:
+            failure = f"HTTP {require_answered_status(listing.status, 'the calendar home listing')}"
+        if listing is None or listing.status != 207 or listing.tree is None:
+            self.set_feature(
+                self.FEATURE,
+                {"support": "unknown", "behaviour": f"cannot test, listing the calendar home failed: {failure}"},
+            )
+            return
+        calendars = self._listed_calendars(home, listing.tree)
+        if not calendars:
+            self.set_feature(
+                self.FEATURE, {"support": "unknown", "behaviour": "cannot test, the calendar home lists no calendar"}
+            )
+            return
+        ghosts = []
+        unverified = []
+        for url in calendars:
+            name = self._name(home, url)
+            try:
+                response = self.client.request(url, "PROPFIND", self.BODY, {"Depth": "0"})
+            except Exception as e:  ## an outage raises; a refusal leaves it open
+                require_answer(e)
+                unverified.append(name)
+                continue
+            status = require_answered_status(response.status, f"the PROPFIND of {name}")
+            if status == 207 and response.tree is not None:
+                status = self._response_status(response.tree) or status
+            if status in (404, 410):
+                ghosts.append(name)
+            elif not 200 <= status < 300:
+                unverified.append(name)
+        if len(ghosts) == 1:
+            self.set_feature(
+                self.FEATURE, {"support": "broken", "behaviour": f"lists a {ghosts[0]} calendar that answers 404"}
+            )
+        elif ghosts:
+            self.set_feature(
+                self.FEATURE,
+                {"support": "broken", "behaviour": f"lists calendars that answer 404: {', '.join(ghosts)}"},
+            )
+        elif unverified:
+            self.set_feature(
+                self.FEATURE,
+                {
+                    "support": "unknown",
+                    "behaviour": f"cannot test, listed calendars did not answer a PROPFIND: {', '.join(unverified)}",
+                },
+            )
+        else:
+            self.set_feature(self.FEATURE, True)
+
+    @staticmethod
+    def _path(url):
+        return unquote(urlsplit(url).path).rstrip("/")
+
+    def _name(self, home, url):
+        """``url`` for a message: decoded, relative to the home where it is below it"""
+        path, home_path = self._path(url), self._path(home)
+        if path.startswith(home_path + "/"):
+            path = path[len(home_path) + 1 :]
+        return path + "/"
+
+    @staticmethod
+    def _response_status(tree):
+        """The status a multistatus gives for the resource itself rather than a property, or None"""
+        for response in tree.findall(dav.Response.tag):
+            status = response.find(dav.Status.tag)
+            if status is not None and status.text:
+                match = re.search(r"\b(\d{3})\b", status.text)
+                if match:
+                    return int(match.group(1))
+        return None
+
+    def _listed_calendars(self, home, tree):
+        """The URLs of the calendars a Depth: 1 listing names, the home itself left out"""
+        urls = []
+        for response in tree.findall(dav.Response.tag):
+            href = response.find(dav.Href.tag)
+            if href is None or not (href.text or "").strip():
+                continue
+            url = urljoin(home, href.text.strip())
+            if self._path(url) == self._path(home):
+                continue
+            for propstat in response.findall(dav.PropStat.tag):
+                status = propstat.find(dav.Status.tag)
+                if status is None or " 200 " not in f"{status.text} ":
+                    continue
+                if propstat.find(f".//{dav.ResourceType.tag}/{cdav.Calendar.tag}") is not None:
+                    urls.append(url)
+                    break
+        return urls
 
 
 class CheckTodoStatusRfc10051(_ValueSweep, Check):
