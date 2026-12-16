@@ -1882,14 +1882,25 @@ class PrepareCalendar(Check):
             ## but the setup goes on in a calendar of its own all the same
             mixed = self._mixed_calendar(mixed_exc)
             try:
-                tasklist = self._own_calendar(f"{cal_id}_tasks", Todo)
-                tasklist.todos()
-            except Exception:
-                tasklist = self.checker.principal.make_calendar(
-                    cal_id=f"{cal_id}_tasks",
-                    name=f"{name} - tasks",
-                    supported_calendar_component_set=["VTODO"],
+                tasklist = self._configured_task_list()
+            except DAVError as e:
+                ## answer-checked: only unknown is graded; checker.tasklist stays
+                ## the event calendar
+                self.set_feature(
+                    "save-load.todo",
+                    {"support": "unknown", "behaviour": f"cannot test, the configured task list was not found ({e})"},
                 )
+                return False
+            if tasklist is None:
+                try:
+                    tasklist = self._own_calendar(f"{cal_id}_tasks", Todo)
+                    tasklist.todos()
+                except Exception:
+                    tasklist = self.checker.principal.make_calendar(
+                        cal_id=f"{cal_id}_tasks",
+                        name=f"{name} - tasks",
+                        supported_calendar_component_set=["VTODO"],
+                    )
             self.checker.tasklist = tasklist
             try:
                 task_with_dtstart = add_if_not_existing(
@@ -1899,13 +1910,71 @@ class PrepareCalendar(Check):
                     dtstart=date(base, 1, 7),
                 )
             except DAVError as e:
-                self.set_feature("save-load.todo", graded_refusal(e, "saving a task is refused ({answer})"))
+                self.set_feature("save-load.todo", self._todo_refused(e, mixed_exc, tasklist))
                 return False
 
             task_with_dtstart.load()
             self.set_feature("save-load.todo")
             self.set_feature("save-load.todo.mixed-calendar", mixed)
         return True
+
+    def _configured_task_list(self):
+        """The task list the configuration names, or None.
+
+        A server may take tasks only in a task list made outside CalDAV - on
+        Bedework 5 every calendar a client creates is VEVENT-only.  The
+        ``tasks`` key of ``test-calendar.compatibility-tests`` names one, by
+        ``cal_id``, ``cal_url`` or ``name`` (as ``principal.calendar()``
+        takes them).  The tester stores its task fixtures there and never
+        deletes it; see ``ServerQuirkChecker.configured_task_list``.
+        """
+        lookup = self.checker.configured_task_list_lookup()
+        if not lookup:
+            return None
+        tasklist = self.checker.principal.calendar(**lookup)
+        self.checker.configured_task_list = tasklist
+        return tasklist
+
+    def _todo_refused(self, exc, mixed_exc, tasklist):
+        """``save-load.todo`` where the task calendar refused a task with
+        ``exc``, after the event calendar refused it with ``mixed_exc``.
+
+        A failed save is ``ungraceful``.  But where the calendar made for
+        tasks reports a component set without VTODO - the server ignored the
+        restriction it was asked for, as Bedework 5 does - no calendar a
+        client can make takes a VTODO.  That is not ``unsupported``: the
+        server may take tasks in a task list it provides itself, or one made
+        in its web UI, which the probe has no way to find.  So ``fragile``.
+        It takes both saves refused by the server: one nobody answered says
+        nothing about where a task may go.
+
+        A task list the configuration names is ``unknown`` where it cannot be
+        read or does not hold VTODO: the configuration is wrong, which says
+        nothing about the server."""
+        verdict = graded_refusal(exc, "saving a task is refused ({answer})")
+        if verdict["support"] != "ungraceful" or refusal_status(mixed_exc) is None:
+            return verdict
+        components = reported_components(tasklist)
+        if tasklist is self.checker.configured_task_list and (
+            components is None or components and "VTODO" not in components
+        ):
+            problem = f"only holds {', '.join(components)}" if components else "could not be read - does it exist?"
+            return {
+                "support": "unknown",
+                "behaviour": f"cannot test, the configured task list refuses a task ({refusal_status(exc)}) and {problem}",
+            }
+        if not components or "VTODO" in components:
+            return verdict
+        return {
+            "support": "fragile",
+            "behaviour": (
+                "no calendar the tester can make takes a VTODO: the event calendar refuses one, and one asked "
+                f"to hold VTODO only holds {', '.join(components)} (the requested component set is ignored) "
+                f"and refuses it ({refusal_status(exc)}); a task list the server provides, or one made "
+                "outside CalDAV, may still take tasks - name it under 'tasks' in "
+                "test-calendar.compatibility-tests to have it used"
+            ),
+        }
 
     @staticmethod
     def _mixed_calendar(exc):
@@ -3600,7 +3669,7 @@ class CheckSupportedComponentSet(Check):
     _REFUSED_BY_TEST_CALENDAR = ("unsupported", "ungraceful", "broken")
 
     def _run_check(self) -> None:
-        reported = self._reported(getattr(self.checker, "calendar", None))
+        reported = reported_components(getattr(self.checker, "calendar", None))
         self._set_exists(reported)
 
         honoured = None
@@ -3624,18 +3693,6 @@ class CheckSupportedComponentSet(Check):
         self._set_honoured(honoured, self._test_calendar_refuses(reported) if honoured is None else [])
 
     ## property-exists, on the test calendar
-
-    def _reported(self, cal):
-        """The component set ``cal`` reports: a list, ``[]`` when the property
-        is absent, ``None`` when it could not be read."""
-        if cal is None:
-            return None
-        try:
-            return list(cal.get_supported_components(with_fallback=False))
-        except (DAVError, AuthorizationError) as exc:
-            ## The library raises a PropfindError carrying no status for an
-            ## absent property; a failed PROPFIND carries one.
-            return None if (dav_error_status(exc) or getattr(exc, "status", None)) else []
 
     def _set_exists(self, reported) -> None:
         if reported is None:
@@ -3747,7 +3804,7 @@ class CheckSupportedComponentSet(Check):
             )
             return None
 
-        reported = self._reported(cal)
+        reported = reported_components(cal)
         ## VJOURNAL as well: it is the type the most servers refuse outright, so
         ## where the calendar reports no set (every type must then be taken) it
         ## is the one that shows the property is missing for a reason.
@@ -3834,7 +3891,7 @@ class CheckSupportedComponentSet(Check):
                 {"support": "unknown", "behaviour": "the calendar was accepted but never became queryable"},
             )
             return
-        reported = self._reported(cal)
+        reported = reported_components(cal)
         stored = {component: self._store(cal, component) for component in self.SEVERAL}
         self.set_feature(self.MULTIPLE, self._grade_several(reported, stored))
 
@@ -4215,6 +4272,23 @@ def no_second_calendar(exc):
     if refusal_status(exc) is None:
         return f"cannot test, making a second calendar got no answer from the server ({exc})"
     return "cannot test, have access to only one calendar"
+
+
+def reported_components(cal):
+    """The component set ``cal`` reports: a list, ``[]`` when the property
+    is absent, ``None`` when it could not be read.
+
+    ``with_fallback=False``: the fallback answers with the RFC default set
+    for a server that reports nothing, which is the right answer for a client
+    and the wrong one for a probe."""
+    if cal is None:
+        return None
+    try:
+        return list(cal.get_supported_components(with_fallback=False))
+    except (DAVError, AuthorizationError) as exc:
+        ## The library raises a PropfindError carrying no status for an
+        ## absent property; a failed PROPFIND carries one.
+        return None if (dav_error_status(exc) or getattr(exc, "status", None)) else []
 
 
 def graded_refusal(exc, refused):

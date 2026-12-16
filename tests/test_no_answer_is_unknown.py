@@ -155,6 +155,7 @@ CLASSIFIERS = {
     "graded_refusal",
     "_deviation_or_outage",
     "_mixed_calendar",
+    "_todo_refused",
     "no_second_calendar",
 }
 
@@ -171,7 +172,7 @@ EXEMPT = {
     "_probe_free_namespace",
     ## A status means the PROPFIND failed (None, no reading); no status is
     ## caldav's way of saying the property is absent.
-    "_reported",
+    "reported_components",
     ## Grades a 4xx as refused and a server failure by its status; anything
     ## else, a gateway or overload included, is None.
     "_store",
@@ -385,6 +386,11 @@ def _prepare_with_refused(component, error):
     client.features = FeatureSet()
     checker = ServerQuirkChecker(client, debug_mode=None)
     checker.principal = Mock()
+    ## The calendar made for tasks or journals reports no component set, so
+    ## a refusal there is a failed save rather than "takes no VTODO"
+    checker.principal.make_calendar.return_value.get_supported_components.side_effect = PropfindError(
+        "supported-calendar-component-set not supported"
+    )
     checker.fixture_base_year = 2000
     check = PrepareCalendar(checker)
     check.expected_features = client.features

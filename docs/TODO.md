@@ -197,18 +197,6 @@ stale-session 401 out of the verdicts, also in handlers catching any
   existed as gone.  The same there touches every check that makes a
   calendar, so it wants a run against the servers before it lands.
 
-## `save-load.todo` on a server that stores a VTODO nowhere
-
-(Clean-context review 2026-09-14, filed rather than fixed.)
-
-`_prepare_task_calendar` records `save-load.todo` as `ungraceful` whenever the
-first task fixture cannot be saved.  That was written for a failed save on an
-otherwise working server; on Bedework 5, where no collection a client can
-create accepts a VTODO at all, "it works, but the client has to catch an error"
-is the wrong claim, and the `bedework_5_0_0` profile says `unknown`.  Decide
-whether such a server is `unsupported` (with a behaviour note) and tell the two
-cases apart in the probe.
-
 ## Probe calendars deleted by `cal_id`
 
 (Clean-context review 2026-09-14, filed rather than fixed.)
