@@ -301,6 +301,17 @@ The tool **will**, while it runs:
   it), in your account and in the second one, all with an id or name starting
   with `csc-`, `csc_` or `caldav-server-checker`, or `testcalendar-` followed
   by a UUID;
+- with a second account configured, change the access control list (RFC 3744)
+  of a throwaway calendar of its own, `csc_acl_probe`, never of yours: it
+  grants that account read access for a few seconds, takes the grant away
+  again and checks that the account is shut out, then does the same with
+  read-free-busy alone, and deletes the calendar.  Where the grant cannot be
+  taken away, or that cannot be checked, the calendar is deleted at once, and
+  where that fails too an error names the calendar and the account it may be
+  left shared with.  A server that cannot delete calendars keeps the empty
+  calendar, with its ACL put back, and the next run reuses it.  Its probe
+  event has an attendee at an `example.invalid` address, and no organizer, so
+  the server sends no invitation;
 - with a second account configured, send invitations to it, which the server
   may also e-mail to that account's address.  The scheduling messages this
   sets off - the invitation, and replies and cancellations the server sends
@@ -316,7 +327,9 @@ What can still go wrong:
   probe colour or order, or renamed to `csc proppatch probe ...`.  A renamed
   calendar is no longer found under its name: rename it back by hand.
   `--cleanup-only` removes test objects only, not property changes or
-  throwaway calendars; the next full run sweeps the throwaway calendars.
+  throwaway calendars; the next full run sweeps the throwaway calendars.  A
+  run cut off during the ACL probe may leave its throwaway calendar,
+  `csc_acl_probe`, readable by the second account until then.
 - **The server cannot delete, or deletes slowly.**  Where a DELETE fails the
   object stays (a warning says so), and a server that keeps deleted objects in
   a trash bin (Nextcloud) keeps the test objects there.
