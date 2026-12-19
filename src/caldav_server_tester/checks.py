@@ -3673,6 +3673,7 @@ class CheckSupportedComponentSet(Check):
         self._set_exists(reported)
 
         honoured = None
+        self._made = []
         ## No calendar can be created, so there is nothing to restrict: the
         ## creation features collapse under create-calendar's own verdict, the
         ## way the set-displayname features do.  takes_effect(), not
@@ -3782,7 +3783,7 @@ class CheckSupportedComponentSet(Check):
         """The creation features are set here; returns the verdict on
         ``honoured`` from the probe calendar, ``None`` where there was no
         calendar to look at."""
-        cal, _attempts, error = self.make_calendar_with_retries(
+        cal, _attempts, error = self._make_probe_calendar(
             self.CAL_ID, supported_calendar_component_set=self.RESTRICTION
         )
         if cal is None:
@@ -3826,7 +3827,7 @@ class CheckSupportedComponentSet(Check):
         to create calendars for a reason of its own, and create-calendar is the
         feature that gets to say so - nothing is claimed here.
         """
-        control, _attempts, control_error = self.make_calendar_with_retries(self.CAL_ID)
+        control, _attempts, control_error = self._make_probe_calendar(self.CAL_ID)
         if control is None:
             return {
                 "support": "unknown",
@@ -3878,7 +3879,7 @@ class CheckSupportedComponentSet(Check):
         }
 
     def _probe_several(self) -> None:
-        cal, _attempts, error = self.make_calendar_with_retries(
+        cal, _attempts, error = self._make_probe_calendar(
             self.CAL_ID_MULTIPLE, supported_calendar_component_set=self.SEVERAL
         )
         if cal is None:
@@ -3998,10 +3999,31 @@ class CheckSupportedComponentSet(Check):
             logging.warning("Could not delete the %s the component-set probe saved (uid %s)", component, uid)
         return "stored"
 
+    def _make_probe_calendar(self, cal_id, **kwargs):
+        """make_calendar_with_retries, keeping the calendar it hands back for
+        _delete_probe_calendars."""
+        cal, attempts, error = self.make_calendar_with_retries(cal_id, **kwargs)
+        if cal is not None:
+            self._made.append(cal)
+        return cal, attempts, error
+
     def _delete_probe_calendars(self) -> None:
-        for cal_id in (self.CAL_ID, self.CAL_ID_MULTIPLE):
+        """Delete the calendars this run made through the objects
+        make_calendar returned - caldav may hand one back at another address
+        than its cal_id, e.g. after a redirect - and then whatever answers at
+        the cal_ids, a leftover of an interrupted run.  An address is deleted
+        once: on most servers the cal_id is where the calendar was made."""
+        made, self._made = getattr(self, "_made", []), []
+        deleted = set()
+        for cal in made + [self.CAL_ID, self.CAL_ID_MULTIPLE]:
             try:
-                DAVObject.delete(self.checker.principal.calendar(cal_id=cal_id))
+                if isinstance(cal, str):
+                    cal = self.checker.principal.calendar(cal_id=cal)
+                url = str(cal.url)
+                if url in deleted:
+                    continue
+                deleted.add(url)
+                DAVObject.delete(cal)
             except Exception:
                 pass
 

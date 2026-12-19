@@ -197,18 +197,19 @@ stale-session 401 out of the verdicts, also in handlers catching any
   existed as gone.  The same there touches every check that makes a
   calendar, so it wants a run against the servers before it lands.
 
-## Probe calendars deleted by `cal_id`
+## Nameless probe calendars
 
 (Clean-context review 2026-09-14, filed rather than fixed.)
 
-`CheckSupportedComponentSet._delete_probe_calendars` deletes
-`principal.calendar(cal_id=...)` for both its probe calendars (`CAL_ID` and
-`CAL_ID_MULTIPLE`), although the check itself notes that the
-`cal_id` is not the collection's address on a server that relocates it.  The
-probe calendar has no display name either, so a prefix sweep may miss it too.
-No server is known to leak one - OX, the relocating server, also answers at the
-`cal_id` address - but deleting the calendar objects `make_calendar` returned
-would not depend on that.
+`CheckSupportedComponentSet` makes its probe calendars (`CAL_ID` and
+`CAL_ID_MULTIPLE`) without a display name.  caldav moves a new calendar's
+address only on a redirect, or for one with a display name on a server
+without `create-calendar.stable-url`; a server that relocates a nameless
+calendar without a redirect would leave it out of reach of both deletes, the
+one through the object `make_calendar` returned and the one by `cal_id`, and
+a prefix sweep by display name would miss it too.  No server is known to do
+so.  Naming the probe calendars would close it, but changes what the probe
+sends, so it wants a run against the real servers first.
 
 ## A fragile retry window can hide an asynchronous delete
 

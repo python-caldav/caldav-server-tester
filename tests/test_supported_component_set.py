@@ -73,7 +73,9 @@ class ComponentSetServer:
         raises_on=None,
         property_raises=False,
         multi_body=None,
+        relocates=False,
     ):
+        self.relocates = relocates
         self.reports = reports
         self.accepts = accepts
         self.refuses = refuses
@@ -85,6 +87,8 @@ class ComponentSetServer:
         self.deleted = []
         self.saved = []
         self.objects_deleted = []
+        self.deleted_urls = []
+        self.made_urls = []
 
     def make_calendar(self, cal_id=None, supported_calendar_component_set=None, **kwargs):
         asked = supported_calendar_component_set
@@ -98,7 +102,11 @@ class ComponentSetServer:
             if self.refuses == "multiple-403":
                 raise MkcalendarError("403 Forbidden", status=403)
         self.created.append((cal_id, asked))
-        return self._calendar(cal_id, asked or ALL, self.reports(asked) if asked else ALL)
+        cal = self._calendar(cal_id, asked or ALL, self.reports(asked) if asked else ALL)
+        if self.relocates:
+            cal.url = f"/dav/user/relocated-{len(self.created)}/"
+        self.made_urls.append(cal.url)
+        return cal
 
     def _calendar(self, cal_id, asked, reported):
         cal = Mock()
@@ -139,6 +147,7 @@ class ComponentSetServer:
 
     def delete(self, cal):
         self.deleted.append(getattr(cal, "cal_id", None))
+        self.deleted_urls.append(getattr(cal, "url", None))
 
 
 def make_check(monkeypatch, server, create_calendar="full", mixed=None):
@@ -500,6 +509,42 @@ def test_both_probe_calendars_are_deleted_before_and_after(monkeypatch, server) 
         assert cal_id.startswith("caldav-server-checker")
     assert explicit(check, EXISTS)
     assert explicit(check, HONOURED)
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        ComponentSetServer(relocates=True),
+        ComponentSetServer(relocates=True, raises_on="VTODO"),
+        ComponentSetServer(relocates=True, refuses="with-component-set"),
+    ],
+    ids=["relocating", "relocating-save-raises", "relocating-control"],
+)
+def test_probe_calendars_are_deleted_where_make_calendar_put_them(monkeypatch, server) -> None:
+    """caldav may hand a new calendar back at another address than its
+    cal_id, e.g. after a redirect, so the calendars made are deleted through
+    the objects make_calendar returned, not looked up by cal_id."""
+    run(monkeypatch, server)
+
+    assert server.made_urls
+    for url in server.made_urls:
+        assert url in server.deleted_urls, url
+
+
+def test_a_probe_calendar_is_deleted_once_per_clean_up(monkeypatch) -> None:
+    """Where the calendar is at its cal_id, the lookup by cal_id after the
+    object delete would only send a second DELETE to the same address."""
+    server = ComponentSetServer()
+    check = make_check(monkeypatch, server)
+    check._made = [server.make_calendar(CheckSupportedComponentSet.CAL_ID)]
+    server.deleted_urls.clear()
+
+    check._delete_probe_calendars()
+
+    assert sorted(server.deleted_urls) == sorted(
+        f"/dav/user/{cal_id}/"
+        for cal_id in (CheckSupportedComponentSet.CAL_ID, CheckSupportedComponentSet.CAL_ID_MULTIPLE)
+    )
 
 
 def test_the_first_probe_calendar_is_gone_before_the_second_is_made(monkeypatch) -> None:
