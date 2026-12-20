@@ -188,6 +188,12 @@ FUTURE_FEATURES: dict[str, dict] = {
         "default": {"support": "full"},
         "links": ["https://datatracker.ietf.org/doc/html/rfc5545#section-3.6.2"],
     },
+    ## caldav PR 872 (https://github.com/python-caldav/caldav/pull/872)
+    "propfind.listed-members-exist": {
+        "description": "Every calendar a Depth: 1 PROPFIND of the calendar home lists is there: a PROPFIND of its own does not answer 404.  RFC 4918 section 9.1 has a Depth: 1 PROPFIND report the members of the collection, so 'broken' is a listing naming a calendar that is not there - Bedework 5 lists a tasks/ calendar, display name and component set and all, that answers 404 when asked directly.  A client that takes the listing's properties as they are hands such a calendar out, to fail when used; where this is broken, it asks each listed calendar first.",
+        "default": {"support": "full"},
+        "links": ["https://datatracker.ietf.org/doc/html/rfc4918#section-9.1"],
+    },
 }
 
 
