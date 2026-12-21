@@ -11142,7 +11142,7 @@ class CheckRelatedTo(Check):
 
     Saves an event with two RELATED-TO lines and loads it back.
     - full: both RELATED-TO lines preserved
-    - broken: only the first RELATED-TO line preserved (subsequent ones stripped)
+    - broken: only one RELATED-TO line preserved (the behaviour says which)
     - unsupported: all RELATED-TO lines stripped
     """
 
@@ -11176,12 +11176,18 @@ END:VCALENDAR""",
             if count == 0:
                 self.set_feature("save-load.icalendar.related-to", False)
             elif count == 1:
+                ## Say which line survived: Bedework keeps the last one (its
+                ## event model holds a single RELATED-TO, and each line parsed
+                ## overwrites the one before), not the first.
+                if "some-parent-uid" in test_obj.data:
+                    behaviour = "only the first RELATED-TO line is kept, the other is stripped"
+                elif "some-sibling-uid" in test_obj.data:
+                    behaviour = "only the last RELATED-TO line is kept, the other is stripped"
+                else:
+                    behaviour = "one RELATED-TO line is kept, with neither value that was sent"
                 self.set_feature(
                     "save-load.icalendar.related-to",
-                    {
-                        "support": "broken",
-                        "behaviour": "first RELATED-TO line preserved but subsequent RELATED-TO lines are stripped",
-                    },
+                    {"support": "broken", "behaviour": behaviour},
                 )
             else:
                 assert count == 2
