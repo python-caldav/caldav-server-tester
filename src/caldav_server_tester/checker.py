@@ -11,6 +11,10 @@ from caldav.compatibility_hints import FeatureSet, write_delay
 from . import checks
 from .checks_base import Check, ProbedFeatureSet, takes_effect, wait_for_search_index
 
+## Check classes that were merged into another one: the old name, as given to
+## --run-checks, runs the new class.  Kept until the next major release.
+RENAMED_CHECKS = {"CheckRelatedTo": "PrepareCalendar"}
+
 ## HTTP methods that change server state.  A server without synchronous-write settles each of
 ## these asynchronously, so the checker sleeps after every such request.
 WRITE_HTTP_METHODS = frozenset({"PUT", "DELETE", "MKCALENDAR", "MKCOL", "PROPPATCH", "MOVE", "COPY", "POST"})
@@ -291,6 +295,10 @@ class ServerQuirkChecker:
             cl(self).run_check(only_once=True)
 
     def check_one(self, check_name):
+        if check_name in RENAMED_CHECKS:
+            new_name = RENAMED_CHECKS[check_name]
+            logging.warning("Check %s is now part of %s; running that instead", check_name, new_name)
+            check_name = new_name
         check = getattr(checks, check_name)(self)
         check.run_check()
 
