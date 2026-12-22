@@ -39,6 +39,7 @@ This release works with caldav 3.7.0: the tester carries the definitions of the 
 ### Changed
 
 - `USAGE.md` states what the tool will and will not touch when `--caldav-calendar` names a calendar with real data in it, and what can still go wrong, in place of "should be safe".
+- **`save-load.icalendar.related-to`** is probed by `PrepareCalendar`, like the other basic save-load features; the check class `CheckRelatedTo` is gone.  The feature and its verdicts are unchanged.  `--run-checks CheckRelatedTo` still works, with a warning, and runs `PrepareCalendar`; `--run-feature save-load.icalendar.related-to` is the lasting way to ask for the probe.
 
 ### Fixed
 

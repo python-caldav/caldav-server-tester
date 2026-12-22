@@ -1751,6 +1751,7 @@ class PrepareCalendar(Check):
         "url.encode-at.literal.collection",
         "url.encode-at.literal.principal",
         "url.encode-at.encoded",
+        "save-load.icalendar.related-to",
     }
 
     def _find_or_create_calendar(self, cal_id, name, test_cal_info):
@@ -2499,6 +2500,67 @@ END:VCALENDAR""",
             )
         except Exception:
             logging.warning("Server rejected the year-2000 old-date probe task")
+
+    def _check_related_to(self, calendar):
+        """Probe ``save-load.icalendar.related-to``: are RELATED-TO properties
+        (RFC 5545 section 3.8.4.5) preserved?
+
+        Saves an event with two RELATED-TO lines and loads it back.
+
+        - full: both RELATED-TO lines preserved
+        - broken: only the first RELATED-TO line preserved (subsequent ones stripped)
+        - unsupported: all RELATED-TO lines stripped
+
+        The event is a throw-away probe under a fresh ``csc_`` UID, deleted
+        again afterwards - not a reusable fixture, so no later check finds it
+        in a search.  Run last in ``_run_check``: a request that gets no answer
+        is raised by ``require_answer`` and ends PrepareCalendar, and by then
+        everything else it measures and provisions is done.
+        """
+        base = self.checker.fixture_base_year
+        uid = f"csc_related_to_{uuid.uuid4().hex[:8]}"
+        test_obj = None
+        try:
+            test_obj = calendar.save_object(
+                Event,
+                f"""BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//tobixen//Caldav-Server-Tester//en_DK
+BEGIN:VEVENT
+UID:{uid}
+DTSTART:{base}0601T120000Z
+DTEND:{base}0601T130000Z
+DTSTAMP:{base}0101T000000Z
+SUMMARY:event with related-to for feature detection
+RELATED-TO;RELTYPE=PARENT:some-parent-uid
+RELATED-TO;RELTYPE=SIBLING:some-sibling-uid
+END:VEVENT
+END:VCALENDAR""",
+            )
+            test_obj.load()
+            count = test_obj.data.count("RELATED-TO")
+            if count == 0:
+                self.set_feature("save-load.icalendar.related-to", False)
+            elif count == 1:
+                self.set_feature(
+                    "save-load.icalendar.related-to",
+                    {
+                        "support": "broken",
+                        "behaviour": "first RELATED-TO line preserved but subsequent RELATED-TO lines are stripped",
+                    },
+                )
+            else:
+                assert count == 2
+                self.set_feature("save-load.icalendar.related-to")
+        except (AuthorizationError, DAVError) as e:
+            require_answer(e)
+            self.set_feature("save-load.icalendar.related-to", {"support": "ungraceful", "behaviour": str(e)})
+        finally:
+            if test_obj:
+                try:
+                    test_obj.delete()
+                except Exception:
+                    pass
 
     def _check_get_by_url(self, calendar):
         """Check if GET requests to server-reported calendar object URLs work."""
@@ -3598,6 +3660,7 @@ END:VCALENDAR""",
         self._check_get_by_url(calendar)
         self._check_stable_url(calendar)
         self._check_encode_at(calendar)
+        self._check_related_to(calendar)
 
 
 class CheckSupportedComponentSet(Check):
@@ -11135,66 +11198,6 @@ class CheckTimezone(Check):
                 "save-load.event.timezone",
                 {"support": "broken", "behaviour": f"Unexpected error during timezone test: {e}"},
             )
-
-
-class CheckRelatedTo(Check):
-    """Check if RELATED-TO properties (RFC5545 section 3.8.4.5) are preserved.
-
-    Saves an event with two RELATED-TO lines and loads it back.
-    - full: both RELATED-TO lines preserved
-    - broken: only the first RELATED-TO line preserved (subsequent ones stripped)
-    - unsupported: all RELATED-TO lines stripped
-    """
-
-    depends_on = {PrepareCalendar}
-    features_to_be_checked = {"save-load.icalendar.related-to"}
-
-    def _run_check(self):
-        cal = self.checker.calendar
-        base = self.checker.fixture_base_year
-        uid = f"csc_related_to_{uuid.uuid4().hex[:8]}"
-        test_obj = None
-        try:
-            test_obj = cal.save_object(
-                Event,
-                f"""BEGIN:VCALENDAR
-VERSION:2.0
-PRODID:-//tobixen//Caldav-Server-Tester//en_DK
-BEGIN:VEVENT
-UID:{uid}
-DTSTART:{base}0601T120000Z
-DTEND:{base}0601T130000Z
-DTSTAMP:{base}0101T000000Z
-SUMMARY:event with related-to for feature detection
-RELATED-TO;RELTYPE=PARENT:some-parent-uid
-RELATED-TO;RELTYPE=SIBLING:some-sibling-uid
-END:VEVENT
-END:VCALENDAR""",
-            )
-            test_obj.load()
-            count = test_obj.data.count("RELATED-TO")
-            if count == 0:
-                self.set_feature("save-load.icalendar.related-to", False)
-            elif count == 1:
-                self.set_feature(
-                    "save-load.icalendar.related-to",
-                    {
-                        "support": "broken",
-                        "behaviour": "first RELATED-TO line preserved but subsequent RELATED-TO lines are stripped",
-                    },
-                )
-            else:
-                assert count == 2
-                self.set_feature("save-load.icalendar.related-to")
-        except (AuthorizationError, DAVError) as e:
-            require_answer(e)
-            self.set_feature("save-load.icalendar.related-to", {"support": "ungraceful", "behaviour": str(e)})
-        finally:
-            if test_obj:
-                try:
-                    test_obj.delete()
-                except Exception:
-                    pass
 
 
 class CheckOpenTimeRangeSearch(Check):
