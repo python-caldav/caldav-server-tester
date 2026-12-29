@@ -296,7 +296,12 @@ def test_the_status_of_a_refusal_is_the_one_of_the_propstat():
 
 SCHEDULING = CheckScheduleCalendarTranspScheduling.FEATURE
 ATTENDEE = "mailto:user2@example.com"
-SCHEDULING_FEATURES = {"scheduling.freebusy-query": {"support": "full"}, "create-calendar": {"support": "full"}}
+OWN, OTHER = "scheduling.freebusy-query", "scheduling.freebusy-query.other"
+SCHEDULING_FEATURES = {
+    OWN: {"support": "full"},
+    OTHER: {"support": "full"},
+    "create-calendar": {"support": "full"},
+}
 
 
 def _run_scheduling(
@@ -422,10 +427,27 @@ def test_scheduling_without_an_address_is_unknown():
 
 def test_scheduling_without_an_outbox_query_is_left_unset():
     cal = TranspCalendar()
-    features = {**SCHEDULING_FEATURES, "scheduling.freebusy-query": {"support": "unsupported"}}
+    features = {**SCHEDULING_FEATURES, OWN: {"support": "unsupported"}, OTHER: {"support": "unknown"}}
     verdict, _, check, _ = _run_scheduling(cal, features)
     assert verdict is None
     assert not check.second_calendar.called
+
+
+@pytest.mark.parametrize("support", ["ungraceful", "broken", "unknown"])
+def test_scheduling_without_the_second_users_busy_time_is_unknown(support):
+    """The probe asks for the busy time of the second user.  Left unset, the
+    feature would take the verdict of the own busy time, which is full"""
+    features = {**SCHEDULING_FEATURES, OTHER: {"support": support}}
+    verdict, _, check, _ = _run_scheduling(TranspCalendar(), features)
+    assert verdict["support"] == "unknown"
+    assert "busy time of the second user" in verdict["behaviour"]
+    assert not check.second_calendar.called
+
+
+def test_scheduling_needs_only_the_second_users_busy_time():
+    features = {**SCHEDULING_FEATURES, OWN: {"support": "ungraceful"}}
+    verdict, _, _, _ = _run_scheduling(TranspCalendar(), features)
+    assert verdict == {"support": "full"}
 
 
 def test_scheduling_calendar_that_cannot_be_made_is_unknown():

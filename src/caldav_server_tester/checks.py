@@ -10282,23 +10282,60 @@ class CheckSchedulingDetails(Check):
             self.set_feature("scheduling.calendar-user-address-set.populated", {"support": "unknown"})
 
 
+def _outbox_free_busy(principal, address, start, end):
+    """What ``principal`` is told through its schedule outbox about the user
+    with the calendar-user address ``address``: the request-statuses other
+    than a plain 2.0, and the busy periods, None where no VFREEBUSY came.
+    ValueError where the answer can't be read."""
+    try:
+        answer = dict(principal.freebusy_request(start, end, [address]))
+        ## A FreeBusy per recipient with calendar data, and under "errors" each
+        ## status that does not start with 2.0 - another success too, or a 2.0
+        ## with whitespace before it, and beside the FreeBusy if there is one.
+        ## Only one recipient was asked for, and the server may spell its
+        ## address another way, so the keys are not compared.
+        statuses = [str(status).strip() for status in (answer.pop("errors", None) or {}).values()]
+        if not answer:
+            return statuses, None
+        return statuses, [period for freebusy in answer.values() for period in busy_periods(freebusy.data)]
+    except (DAVError, OSError):
+        raise
+    except Exception as exc:
+        ## also caldav's assertion that the answer is a schedule-response
+        raise ValueError(f"the answer cannot be read: {exc!r}") from exc
+
+
 class CheckFreeBusyQueryRFC6638(Check):
     """
-    Checks support for RFC6638 freebusy query via the schedule outbox (section 4.1).
+    Checks the free-busy request of RFC 6638 section 5, a VFREEBUSY REQUEST
+    POSTed to the schedule outbox: first for the user's own busy time, then
+    for that of a second user, who has not granted the first one anything.
 
-    POSTs a VFREEBUSY REQUEST to the principal's schedule outbox listing an
-    attendee, and checks whether the server responds without error.  When a
-    second principal is available (via extra_principals), queries that
-    principal's free/busy — a more realistic cross-user scenario.  Reports
-    unknown when no second principal is configured, since RFC6638 is a
-    multi-user protocol and a self-query would give unreliable results.
+    An event is stored with the user asked for, and full means that its time
+    comes back as busy.  Neither a 200 nor a request-status of 2.0 is enough.
+    The answer has a request-status for each recipient, which may be an
+    error; Zimbra 8.8 names no recipient unless the request has the Originator
+    and Recipient headers of the drafts that came before RFC 6638; and SOGo
+    and Stalwart 0.16 answer 2.0 without busy time for a second user who is
+    busy, which cannot be told from a free one.  Such an answer is broken only
+    where the second user does see the event in the own busy time: a server
+    need not count every calendar.
+
+    RFC 6638 lets a server refuse to tell about another user (section 11.3).
+    With one user configured the second half is unknown.
 
     Distinct from CheckFreeBusyQuery which uses a REPORT against a
     calendar collection.  Requires scheduling and scheduling.mailbox.
     """
 
-    depends_on = {CheckSchedulingDetails}
-    features_to_be_checked = {"scheduling.freebusy-query"}
+    depends_on = {CheckSchedulingDetails, CheckMakeDeleteCalendar, PrepareCalendar}
+    OWN = "scheduling.freebusy-query"
+    OTHER = "scheduling.freebusy-query.other"
+    features_to_be_checked = {OWN, OTHER}
+    CALENDAR_ID = "csc_outbox_free_busy"
+    UID = "csc_outbox_free_busy_event"
+    ## Bedework 3 needs about 15 seconds before an event is busy time
+    TIMEOUT, INTERVAL = 30, 2
 
     def _run_check(self) -> None:
         if self.feature_ungood("scheduling.mailbox"):
@@ -10306,47 +10343,172 @@ class CheckFreeBusyQueryRFC6638(Check):
 
         principal = self.checker.principal
         if principal is None:
-            self.set_feature("scheduling.freebusy-query", {"support": "unknown"})
+            self.set_feature(self.OWN, {"support": "unknown"})
+            self.set_feature(self.OTHER, {"support": "unknown"})
             return
 
-        ## Determine the attendee address to query.
-        ## Prefer a second principal (cross-user scenario); fall back to self-query.
-        extra_principals = self.checker.extra_principals
-        if extra_principals:
-            attendee_principal = extra_principals[0]
-            attendee_address = resolve_cu_address(attendee_principal)
-            if not attendee_address:
-                self.set_feature("scheduling.freebusy-query", {"support": "unknown"})
-                return
+        self.set_feature(self.OWN, self._probe(principal))
+        if self.checker.extra_principals:
+            self.set_feature(self.OTHER, self._probe(self.checker.extra_principals[0], other=True))
         else:
-            ## No second principal — cannot perform a meaningful cross-user probe.
-            ## RFC6638 is a multi-user protocol; mark as unknown rather than
-            ## testing against ourselves (self-queries may produce false results).
-            ## (The early return above already handles the no-scheduling case.)
             self.set_feature(
-                "scheduling.freebusy-query",
+                self.OTHER,
                 {
                     "support": "unknown",
                     "behaviour": "not tested: only one user configured; server claims scheduling support",
                 },
             )
-            return
 
-        ## This check does not depend on PrepareCalendar, so derive the base year
-        ## directly; the near-future range avoids window restrictions on free-busy.
-        base = getattr(self.checker, "fixture_base_year", None) or _base_year()
-        dtstart = datetime(base, 1, 9, 0, 0, 0, tzinfo=utc)
-        dtend = datetime(base, 1, 10, 0, 0, 0, tzinfo=utc)
+    @staticmethod
+    def _unknown(why):
+        return {"support": "unknown", "behaviour": f"cannot test, {why}"}
+
+    def _probe(self, owner, other=False):
+        """The verdict on asking for the busy time of ``owner``"""
+        address = resolve_cu_address(owner)
+        if not address:
+            return self._unknown("the user has no calendar-user address")
+        year = self.checker.fixture_base_year
+        self._window = datetime(year, 1, 9, tzinfo=utc), datetime(year, 1, 23, tzinfo=utc)
+        ## An error needs no event, and what is busy already would hide it
+        periods, _, verdict = self._ask(address, other)
+        if verdict:
+            return verdict
+        start = next(
+            (
+                start
+                for start in (datetime(year, 1, day, 10, tzinfo=utc) for day in range(9, 23))
+                if not self._is_busy(periods, start)
+            ),
+            None,
+        )
+        if start is None:
+            return self._unknown("the user is already busy at the time of the probe's event")
 
         try:
-            principal.freebusy_request(dtstart, dtend, [attendee_address])
-            self.set_feature("scheduling.freebusy-query")
-        except (AuthorizationError, DAVError, NotFoundError) as e:
-            require_answer(e)
-            self.set_feature("scheduling.freebusy-query", {"support": "ungraceful", "behaviour": str(e)})
-        except Exception as e:
-            require_answer(e)
-            self.set_feature("scheduling.freebusy-query", {"support": "broken", "behaviour": str(e)})
+            cal, throwaway = self._calendar(owner, other)
+        except (DAVError, AuthorizationError) as exc:
+            require_answer(exc)
+            return self._unknown("the user cannot create a calendar")
+        event = None
+        try:
+            if throwaway:
+                ## Bedework 3 creates calendars transparent: create-calendar.default-opaque
+                with contextlib.suppress(DAVError, AuthorizationError):
+                    cal.set_properties([_ScheduleCalendarTransp() + _Opaque()])
+            try:
+                event = cal.add_event(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//caldav-server-tester//free-busy probe//EN\r\n"
+                    f"BEGIN:VEVENT\r\nUID:{self.UID}\r\nDTSTAMP:{year}0101T000000Z\r\nSUMMARY:{self.UID}\r\n"
+                    f"TRANSP:OPAQUE\r\nDTSTART:{start:%Y%m%dT%H%M%SZ}\r\n"
+                    f"DTEND:{start + timedelta(hours=1):%Y%m%dT%H%M%SZ}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                )
+            except (DAVError, AuthorizationError) as exc:
+                require_answer(exc)
+                return self._unknown("an event cannot be stored")
+            return self._wait_for_busy(owner, address, start, other)
+        finally:
+            ## The event first: the calendar may be one that stays.  It may
+            ## have been stored although add_event() raised.
+            with contextlib.suppress(Exception):
+                (event or cal.object_by_uid(self.UID)).delete()
+            if throwaway:
+                with contextlib.suppress(Exception):
+                    cal.delete()
+
+    def _calendar(self, owner, other):
+        """A calendar of ``owner``'s for the event, and whether it is a new
+        one.  Raises what making one raises, for the second user."""
+        try:
+            if not other and not self.takes_effect("create-calendar"):
+                return self.checker.calendar, False
+            cal = self.second_calendar(self.CALENDAR_ID, principal=owner)
+        except (DAVError, AuthorizationError) as exc:
+            require_answer(exc)
+            if other:
+                raise
+            return self.checker.calendar, False
+        return cal, True
+
+    def _wait_for_busy(self, owner, address, start, other):
+        """The verdict once ``owner`` has an event at ``start``"""
+        for waited in range(0, self.TIMEOUT + 1, self.INTERVAL):
+            if waited:
+                time.sleep(self.INTERVAL)
+            ## Asked for first, as the event may turn up between the two
+            counted = other and self._sees_own(owner, address, start)
+            periods, status, verdict = self._ask(address, other)
+            if verdict:
+                return verdict
+            if self._is_busy(periods, start):
+                return {"support": "full"}
+            if counted:
+                return {
+                    "support": "broken",
+                    "behaviour": f"request-status {status} without busy time, although the user is busy",
+                }
+        return self._unknown("the event is never busy, so its calendar may not count towards the busy time at all")
+
+    def _sees_own(self, owner, address, start):
+        """Whether ``owner`` is told that the own time at ``start`` is busy"""
+        try:
+            _, periods = _outbox_free_busy(owner, address, *self._window)
+        except DAVError as exc:
+            require_answer(exc)
+            return False
+        except ValueError:
+            return False
+        return self._is_busy(periods or [], start)
+
+    @staticmethod
+    def _is_busy(periods, start):
+        """Whether ``periods`` overlap the hour from ``start``"""
+        return any(begin < start + timedelta(hours=1) and end > start for begin, end in periods)
+
+    def _ask(self, address, other):
+        """The busy periods, the request-status they came with, and None; or
+        the verdict in the last place, where no VFREEBUSY came"""
+        failure = None
+        with self.checker.record_responses(("POST",)) as posts:
+            try:
+                statuses, periods = _outbox_free_busy(self.checker.principal, address, *self._window)
+            except (DAVError, ValueError) as exc:
+                failure = require_answer(exc)
+        ## caldav reads the answer whatever its HTTP status, and fails on what
+        ## Bedework 5 sends with its 500
+        if posts and posts[-1].status >= 400:
+            require_answered_status(posts[-1].status, "the free-busy request")
+            behaviour = f"{posts[-1].status} {posts[-1].reason or ''}".strip()
+            return None, None, {"support": "ungraceful", "behaviour": behaviour}
+        if isinstance(failure, DAVError):
+            return None, None, {"support": "ungraceful", "behaviour": str(failure)}
+        if failure:
+            return None, None, {"support": "broken", "behaviour": str(failure)}
+        errors = [status for status in statuses if not status.startswith("2.")]
+        if errors:
+            behaviour = f"request-status {', '.join(errors)}"
+            ## 5.1 is "likely due to a temporary failure" (RFC 6638 section
+            ## 3.2.9): no statement about the feature, as a 503 is none
+            if all(status.startswith("5.1") for status in errors):
+                return None, None, {"support": "unknown", "behaviour": behaviour}
+            if not str(address).lower().startswith("mailto:"):
+                ## The principal URL stands in (RFC 6638 section 2.4.1), which
+                ## Xandikos and Nextcloud do not know, not even as the own one
+                behaviour += "; the user has no mailto: address"
+            elif other and any(status.startswith("3.8") for status in errors):
+                ## 3.8 is for insufficient privileges (same section)
+                behaviour += ": a permission is missing"
+            return None, None, {"support": "ungraceful", "behaviour": behaviour}
+        if periods is None:
+            return (
+                None,
+                None,
+                {
+                    "support": "broken",
+                    "behaviour": "the answer has neither busy time nor an error for the user asked for",
+                },
+            )
+        return periods, ", ".join(statuses) or "2.0", None
 
 
 class CheckScheduleCalendarTranspScheduling(CheckScheduleCalendarTransp):
@@ -10359,7 +10521,8 @@ class CheckScheduleCalendarTranspScheduling(CheckScheduleCalendarTransp):
     asked for; it is graded as the free-busy-query REPORT is, by
     CheckScheduleCalendarTransp.  An event busy under neither value is
     unknown: some servers count only the calendars in the free-busy set of
-    the inbox, which a new calendar need not be in.
+    the inbox, which a new calendar need not be in.  So is the feature where
+    the second user's busy time is not given (scheduling.freebusy-query.other).
     """
 
     depends_on = {CheckFreeBusyQueryRFC6638, CheckMakeDeleteCalendar}
@@ -10371,10 +10534,15 @@ class CheckScheduleCalendarTranspScheduling(CheckScheduleCalendarTransp):
     NOT_RESPECTED = "broken"
 
     def _run_check(self) -> None:
-        if not self.feature_check_result("scheduling.freebusy-query"):
+        given = self.feature_check_result(CheckFreeBusyQueryRFC6638.OTHER)
+        if not given and not self.feature_check_result(CheckFreeBusyQueryRFC6638.OWN):
             return
         if not self.checker.extra_principals:
             self.set_feature(self.FEATURE, self._unknown("only one user is configured"))
+            return
+        if not given:
+            ## Left unset, it would take the verdict of the own busy time
+            self.set_feature(self.FEATURE, self._unknown("the busy time of the second user is not given"))
             return
         attendee = self.checker.extra_principals[0]
         self._attendee = resolve_cu_address(attendee)
@@ -10394,20 +10562,10 @@ class CheckScheduleCalendarTranspScheduling(CheckScheduleCalendarTransp):
                 cal.delete()
 
     def _busy(self, cal, start, end):
-        ## One FreeBusy per recipient, keyed as the server writes the
-        ## address, and the errors apart
-        try:
-            answer = dict(self.checker.principal.freebusy_request(start, end, [self._attendee]))
-        except AssertionError as exc:
-            ## caldav's check that the answer is a schedule-response
-            raise ValueError(f"the answer is no schedule-response: {exc!r}") from exc
-        errors = answer.pop("errors", None)
-        if len(answer) != 1:
-            raise ValueError(f"no busy time for the second user: {errors or answer}")
-        try:
-            return busy_periods(next(iter(answer.values())).data)
-        except Exception as exc:
-            raise ValueError(repr(exc)) from exc
+        statuses, periods = _outbox_free_busy(self.checker.principal, self._attendee, start, end)
+        if periods is None:
+            raise ValueError(f"no busy time for the second user: {', '.join(statuses) or 'not named in the answer'}")
+        return periods
 
 
 class CheckScheduleTag(Check):

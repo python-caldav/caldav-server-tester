@@ -45,8 +45,16 @@ FUTURE_FEATURES: dict[str, dict] = {
             "https://datatracker.ietf.org/doc/html/rfc4791#section-7.10",
         ],
     },
+    "scheduling.freebusy-query.other": {
+        "description": "The free-busy request through the schedule outbox (RFC 6638 section 5) also gives the busy time of another user of the server, who has not granted the requesting user anything.  scheduling.freebusy-query is the same for the requesting user's own busy time.  RFC 6638 lets a server refuse this (section 11.3): 'ungraceful' when the answer is an error, such as the request-status 3.8;No authority (Stalwart 1.1) or 3.7 (Baikal, Davis).  'broken' when it is a success without the busy time of a user who is busy (SOGo, Stalwart 0.16), which looks like a user who is free.  'unknown' with only one user configured, and where the other user does not see the probe's event in the own busy time either.  Servers that refuse it may give it once the other user has shared a calendar or granted a privilege.",
+        "default": {"support": "full"},
+        "links": [
+            "https://datatracker.ietf.org/doc/html/rfc6638#section-5",
+            "https://datatracker.ietf.org/doc/html/rfc6638#section-11.3",
+        ],
+    },
     "scheduling.freebusy-query.schedule-calendar-transp": {
-        "description": "The schedule-calendar-transp property of a calendar (RFC 6638 section 9.1) can be set to both transparent and opaque, is read back as set, and is respected where that section is about: the owner's busy time as a free-busy request through the schedule outbox (section 5) gives it, so the events of a transparent calendar are no busy time of the owner, those of an opaque one are.  Graded as freebusy-query.schedule-calendar-transp, the same for the free-busy-query REPORT, except that a value read back but not followed by the busy time is 'broken' here.  'unknown' with only one user configured, where that user is already busy at the time of the probe's event, and where the event is busy under neither value, as a server may count only the calendars in the free-busy set of the inbox; a refused, lost or wrongly stored value is still graded then.",
+        "description": "The schedule-calendar-transp property of a calendar (RFC 6638 section 9.1) can be set to both transparent and opaque, is read back as set, and is respected where that section is about: the owner's busy time as a free-busy request through the schedule outbox (section 5) gives it, so the events of a transparent calendar are no busy time of the owner, those of an opaque one are.  Graded as freebusy-query.schedule-calendar-transp, the same for the free-busy-query REPORT, except that a value read back but not followed by the busy time is 'broken' here.  'unknown' with only one user configured, where the busy time of the second user is not given (scheduling.freebusy-query.other), where that user is already busy at the time of the probe's event, and where the event is busy under neither value, as a server may count only the calendars in the free-busy set of the inbox; a refused, lost or wrongly stored value is still graded then.",
         "default": {"support": "full"},
         "links": [
             "https://datatracker.ietf.org/doc/html/rfc6638#section-9.1",
