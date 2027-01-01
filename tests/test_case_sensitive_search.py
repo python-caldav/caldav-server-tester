@@ -48,6 +48,7 @@ def _probe(monkeypatch: pytest.MonkeyPatch, server=_honest, visible=tuple(EVENTS
 
     def search(self, calendar, *args, **kwargs):
         assert kwargs.get("post_filter") is False
+        assert kwargs.get("compatibility_workarounds") is False
         text = self._property_filters.get("summary")
         case_sensitive = self._property_case_sensitive.get("summary", True)
         return [_event(uid) for uid in server(text, case_sensitive, visible)]
