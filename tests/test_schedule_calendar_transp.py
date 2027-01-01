@@ -346,8 +346,9 @@ def test_scheduling_respected_is_full():
     assert cal.deleted
 
 
-def test_scheduling_without_a_base_year_uses_its_own():
+def test_scheduling_without_a_base_year_uses_its_own(monkeypatch):
     """Run on its own, without PrepareCalendar"""
+    monkeypatch.setattr("caldav_server_tester.checks._base_year", lambda: 2027)  # TranspCalendar's year
     verdict, _, _, _ = _run_scheduling(TranspCalendar(), base_year=None)
     assert verdict is not None
     assert verdict["support"] != "unknown"

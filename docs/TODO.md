@@ -153,10 +153,6 @@ path crashes).
 
 Make an overview of all the tasks, events and journals we have on the calendar, compared to all the checks we're doing, maybe some of the events or tasks are redundant?
 
-## Use `PrepareCalendar` class
-
-There is a new class `CheckRelatedTo` that adds a couple of things and checks on them.  The other `save-load.*`-tests are included in the PrepareCalendar class.  Please make things consistent.
-
 ## `search.time-range.todo.duration` should be sharpened
 
 This:

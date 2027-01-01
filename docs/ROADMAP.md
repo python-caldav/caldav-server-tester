@@ -309,8 +309,9 @@ SCREEN, VIDEO), `LABEL` on `CONFERENCE` and `IMAGE`.
 **What already exists.**  `CheckCalendarProperties` probes `calendar-color`,
 `calendar-color.name` and `calendar-order` - the Apple/Mozilla *WebDAV* collection
 properties, which are not RFC 7986 and are no longer part of this item.
-`CheckRelatedTo` is the template every probe below follows: PUT a hand-written
-`VCALENDAR`, load it, count what came back, grade it, delete in a `finally`.
+The `RELATED-TO` probe (`PrepareCalendar._check_related_to`) is the template
+every probe below follows: PUT a hand-written `VCALENDAR`, load it, count what
+came back, grade it, delete in a `finally`.
 
 **Feature naming.**  Optimise for leaving the maximum amount of configuration
 implicit: a hand-maintained per-server list of which iCalendar properties a
